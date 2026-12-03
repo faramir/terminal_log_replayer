@@ -155,40 +155,36 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v9'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v10'); root.geometry('1100x750')
         self.settings_path=os.path.join(os.path.expanduser('~'),'.putty-replay.json'); self.path=None
         try:
             with open(self.settings_path,encoding='utf-8') as f: self.settings=json.load(f)
         except (OSError,ValueError): self.settings={}
         self.settings.setdefault('files',{}); self.settings.setdefault('recent',[])
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
-        top = ttk.Frame(root, padding=8); top.pack(fill='x')
-        ttk.Button(top, text='Otworz log', command=self.open).pack(side='left')
-        self.auto_geometry=tk.BooleanVar(value=True); self.cols = tk.StringVar(value='237'); self.rows = tk.StringVar(value='64'); self.enc = tk.StringVar(value='utf-8')
-        for label, var, width in [('Kolumny',self.cols,6),('Wiersze',self.rows,6),('Kodowanie',self.enc,12)]:
-            ttk.Label(top,text=label).pack(side='left',padx=(12,3)); ttk.Entry(top,textvariable=var,width=width).pack(side='left')
-        ttk.Button(top,text='Zapisz ekran',command=self.save).pack(side='right'); ttk.Button(top,text='Kopiuj ekran',command=self.copy).pack(side='right',padx=5)
-        controls=ttk.Frame(root,padding=(8,0)); controls.pack(fill='x')
-        for label, action in [('<< 100',lambda:self.jump(-100)),('< 1',lambda:self.jump(-1)),('Play / Pause',self.toggle),('1 >',lambda:self.jump(1)),('100 >>',lambda:self.jump(100))]:
-            ttk.Button(controls,text=label,command=action).pack(side='left',padx=2)
-        self.speed=tk.StringVar(value='100'); ttk.Label(controls,text='Klatki/s').pack(side='left',padx=5); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000'],width=5,state='readonly').pack(side='left')
-        self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
-        ttk.Label(controls,text='B/klatke').pack(side='left',padx=4); ttk.Combobox(controls,textvariable=self.batch,values=['32','64','128','256','512','1024','4096','16384','65536'],width=5,state='readonly').pack(side='left')
-        ttk.Checkbutton(top,text='DEC graphics',variable=self.graphics).pack(side='left',padx=5)
-        ttk.Checkbutton(controls,text='Auto rozmiar',variable=self.auto_geometry).pack(side='left',padx=5)
-        self.pos=ttk.Label(controls,text='0 / 0'); self.pos.pack(side='right')
-        self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=10,pady=5); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
-        search=ttk.Frame(root,padding=8); search.pack(fill='x'); self.query=tk.StringVar(); ttk.Label(search,text='Szukaj tekstu:').pack(side='left'); e=ttk.Entry(search,textvariable=self.query); e.pack(side='left',fill='x',expand=True,padx=5); e.bind('<Return>',lambda _:self.search(1)); ttk.Button(search,text='Wstecz',command=lambda:self.search(-1)).pack(side='left'); ttk.Button(search,text='Dalej',command=lambda:self.search(1)).pack(side='left'); ttk.Button(search,text='Przerwij',command=self.cancel.set).pack(side='right')
-        viewbar=ttk.Frame(root,padding=(8,0)); viewbar.pack(fill='x'); self.geometry_label=tk.StringVar(value='237 x 64'); ttk.Label(viewbar,textvariable=self.geometry_label).pack(side='left'); ttk.Button(viewbar,text='A-',command=lambda:self.zoom(-1)).pack(side='left',padx=5); ttk.Button(viewbar,text='A+',command=lambda:self.zoom(1)).pack(side='left'); ttk.Button(viewbar,text='Lewy gorny rog',command=self.home_view).pack(side='left',padx=5)
+        style=ttk.Style(root)
+        style.theme_use('clam')
+        style.configure('.', font=('DejaVu Sans',10), background='#eef1f5', foreground='#243247')
+        style.configure('TButton', padding=(10,5), relief='flat')
+        style.map('TButton', background=[('active','#d5e0ed'),('pressed','#c2d1e2')])
+        style.configure('Accent.TButton', background='#315e9e', foreground='white')
+        style.map('Accent.TButton', background=[('active','#244b83'),('pressed','#1c3c6b')])
+        style.configure('TScale', background='#eef1f5', troughcolor='#c4d0df')
+        root.configure(background='#eef1f5')
+        root.option_add('*Menu.font', ('DejaVu Sans',10))
+        self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
+        self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
+        self.query=tk.StringVar(); self.geometry_label=tk.StringVar(value='237 x 64')
+        controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
+        for label, action in [('-100',lambda:self.jump(-100)),('-1',lambda:self.jump(-1)),('Play / Pause',self.toggle),('+1',lambda:self.jump(1)),('+100',lambda:self.jump(100))]:
+            ttk.Button(controls,text=label,command=action,width=13 if label=='Play / Pause' else 5,style='Accent.TButton' if label=='Play / Pause' else 'TButton').pack(side='left',padx=2)
+        ttk.Label(controls,text='FPS').pack(side='left',padx=(12,4)); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000'],width=5,state='readonly').pack(side='left')
+        ttk.Button(controls,text='Stop',command=self.stop,width=5).pack(side='left',padx=5)
+        self.pos=ttk.Label(root,text='Klatka fragmentu: 0 / 0',padding=(12,2)); self.pos.pack(fill='x')
+        self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); ttk.Label(root,textvariable=self.status,padding=8).pack(fill='x'); root.after(80,self.poll)
         self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False)
-        options=ttk.Frame(root,padding=(8,2)); options.pack(fill='x',before=pane)
-        ttk.Label(options,text='Motyw').pack(side='left'); themebox=ttk.Combobox(options,textvariable=self.theme,values=list(THEMES),state='readonly',width=16); themebox.pack(side='left'); themebox.bind('<<ComboboxSelected>>',lambda e:self.apply_theme())
-        ttk.Checkbutton(options,text='Kontrast',variable=self.contrast,command=self.apply_theme).pack(side='left',padx=6)
-        ttk.Label(options,text='Checkpoint %').pack(side='left'); ttk.Combobox(options,textvariable=self.checkpoints,values=['0','1','2','5','10'],width=4,state='readonly').pack(side='left')
-        ttk.Checkbutton(options,text='Vim (przy nastepnym otwarciu)',variable=self.vim).pack(side='left',padx=6)
-        ttk.Button(options,text='Usun checkpointy',command=self.clear_checkpoints).pack(side='right')
         self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
         fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
@@ -198,9 +194,62 @@ class App:
         bm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Zakladki',menu=bm)
         bm.add_command(label='Dodaj zakladke...',command=self.add_bookmark,accelerator='Ctrl+B')
         bm.add_command(label='Zarzadzaj zakladkami...',command=self.bookmarks)
+        fm.insert_command(2,label='Zapisz ekran...',command=self.save,accelerator='Ctrl+S')
+        fm.insert_command(3,label='Kopiuj ekran',command=self.copy)
+        sm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Szukaj',menu=sm)
+        sm.add_command(label='Szukaj tekstu...',command=self.find_dialog,accelerator='Ctrl+F')
+        sm.add_command(label='Nastepne wystapienie',command=lambda:self.search(1),accelerator='F3')
+        sm.add_command(label='Poprzednie wystapienie',command=lambda:self.search(-1),accelerator='Shift+F3')
+        vm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Widok',menu=vm)
+        tm=tk.Menu(vm,tearoff=False); vm.add_cascade(label='Motyw terminala',menu=tm)
+        for name in THEMES: tm.add_radiobutton(label=name,variable=self.theme,value=name,command=self.apply_theme)
+        vm.add_checkbutton(label='Korekcja kontrastu',variable=self.contrast,command=self.apply_theme)
+        vm.add_command(label='Wieksza czcionka',command=lambda:self.zoom(1),accelerator='Ctrl++')
+        vm.add_command(label='Mniejsza czcionka',command=lambda:self.zoom(-1),accelerator='Ctrl+-')
+        vm.add_command(label='Lewy gorny rog',command=self.home_view)
+        em=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Ustawienia',menu=em)
+        em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
+        em.add_checkbutton(label='Tryb Vim (nastepne otwarcie)',variable=self.vim)
+        cm=tk.Menu(em,tearoff=False); em.add_cascade(label='Checkpointy',menu=cm)
+        for value in ('0','1','2','5','10'): cm.add_radiobutton(label='Wylaczone' if value=='0' else value+'%',variable=self.checkpoints,value=value)
+        em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
+        root.bind('<Control-f>',lambda e:self.find_dialog()); root.bind('<F3>',lambda e:self.search(1)); root.bind('<Shift-F3>',lambda e:self.search(-1)); root.bind('<Control-s>',lambda e:self.save()); root.bind('<Control-plus>',lambda e:self.zoom(1)); root.bind('<Control-equal>',lambda e:self.zoom(1)); root.bind('<Control-minus>',lambda e:self.zoom(-1))
         root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
         root.after(10000,self.autosave)
+    def stop(self):
+        self.playing=False; self.cancel.set()
+    def find_dialog(self):
+        if self.busy or not self.frames:return
+        self.playing=False
+        term=simpledialog.askstring('Szukaj tekstu','Tekst:',initialvalue=self.query.get(),parent=self.root)
+        if term is not None:
+            self.query.set(term)
+            if term:self.search(1)
+            else:self.show(self.index)
+    def terminal_dialog(self):
+        win=tk.Toplevel(self.root); win.title('Terminal i dekodowanie'); win.transient(self.root); win.grab_set(); win.resizable(False,False)
+        body=ttk.Frame(win,padding=16); body.pack(fill='both',expand=True)
+        ttk.Label(body,textvariable=self.geometry_label).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,10))
+        variables={key:tk.StringVar(value=getattr(self,key).get()) for key in ('cols','rows','enc','batch')}
+        auto=tk.BooleanVar(value=self.auto_geometry.get()); graphics=tk.BooleanVar(value=self.graphics.get())
+        ttk.Checkbutton(body,text='Automatyczny rozmiar',variable=auto).grid(row=1,column=0,columnspan=2,sticky='w')
+        for row,(label,key) in enumerate([('Kolumny','cols'),('Wiersze','rows'),('Kodowanie','enc'),('Bajty / klatke','batch')],2):
+            ttk.Label(body,text=label).grid(row=row,column=0,sticky='w',pady=4,padx=(0,12))
+            if key=='batch': widget=ttk.Combobox(body,textvariable=variables[key],values=['32','64','128','256','512','1024','4096','16384','65536'],state='readonly',width=16)
+            else: widget=ttk.Entry(body,textvariable=variables[key],width=18)
+            widget.grid(row=row,column=1,sticky='ew')
+        ttk.Checkbutton(body,text='DEC graphics',variable=graphics).grid(row=6,column=0,columnspan=2,sticky='w')
+        ttk.Label(body,text='Zmiany dotycza kolejnego otwarcia logu.').grid(row=7,column=0,columnspan=2,pady=10)
+        def apply():
+            try:
+                c,r=int(variables['cols'].get()),int(variables['rows'].get()); codecs.lookup(variables['enc'].get())
+                if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
+            except Exception as e:messagebox.showerror('Ustawienia',str(e),parent=win);return
+            for key,var in variables.items():getattr(self,key).set(var.get())
+            self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.pending_terminal_settings=True; self.remember(); win.destroy()
+        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=8,column=0,sticky='e',padx=4)
+        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=8,column=1,sticky='ew')
     def restore_preferences(self):
         for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
@@ -278,7 +327,7 @@ class App:
         resume=rec.get('offset',0)
         if resume and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?'):resume=0
         for key,value in rec.get('params',{}).items():
-            if key != 'vim':getattr(self,key).set(value)
+            if key != 'vim' and not getattr(self,'pending_terminal_settings',False):getattr(self,key).set(value)
         try:
             c,r=int(self.cols.get()),int(self.rows.get()); enc=self.enc.get(); codecs.lookup(enc)
             if self.auto_geometry.get():
@@ -289,7 +338,7 @@ class App:
             else: self.geometry_label.set(f'{c} x {r} | recznie')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
         except Exception as e:messagebox.showerror('Ustawienia',str(e));return
-        self.playing=False; self.reset_view=True
+        self.pending_terminal_settings=False; self.playing=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
