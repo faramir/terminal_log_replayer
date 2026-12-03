@@ -199,6 +199,16 @@ def cell_width(font):
     widths = {font.measure(ch) for ch in FONT_SAMPLE}
     return next(iter(widths)) if len(widths) == 1 and min(widths) > 0 else None
 
+def named_fixed_font(root, size, name):
+    installed = {n.casefold(): n for n in tkfont.families(root)}
+    name = installed.get(name.strip().casefold())
+    if not name:
+        return None
+    font = tkfont.Font(root=root, family=name, size=size)
+    if font.actual('family').casefold() != name.casefold():
+        return None
+    return font if cell_width(font) is not None else None
+
 def terminal_font(root, size=10, preferred=None):
     installed = {name.casefold(): name for name in tkfont.families(root)}
     fixed = tkfont.nametofont('TkFixedFont', root=root).actual('family')
@@ -225,7 +235,7 @@ def configure_cell_style(font, base, bold, italic, underline, strike):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v21'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v22'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -260,7 +270,7 @@ class App:
         self.pos=ttk.Label(controls,text='Klatka: 0 / 0'); self.pos.pack(side='left',padx=12)
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
-        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font='TkFixedFont',background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=terminal_font(root,10); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
+        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font='TkFixedFont',background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=terminal_font(root,10); self.text.configure(font=self.base_font); self.font_size=10; self.font_preference=""; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); root.after(80,self.poll)
         self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.workers=tk.StringVar(value='2'); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
         self.restore_preferences(); self.apply_theme()
@@ -283,6 +293,7 @@ class App:
         tm=tk.Menu(vm,tearoff=False); vm.add_cascade(label='Motyw terminala',menu=tm)
         for name in THEMES: tm.add_radiobutton(label=name,variable=self.theme,value=name,command=self.apply_theme)
         vm.add_checkbutton(label='Korekcja kontrastu',variable=self.contrast,command=self.apply_theme)
+        vm.add_command(label='Czcionka terminala...',command=self.font_dialog)
         vm.add_command(label='Wieksza czcionka',command=lambda:self.zoom(1),accelerator='Ctrl++')
         vm.add_command(label='Mniejsza czcionka',command=lambda:self.zoom(-1),accelerator='Ctrl+-')
         vm.add_command(label='Lewy gorny rog',command=self.home_view)
@@ -647,12 +658,13 @@ class App:
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
+            self.font_preference=str(self.settings.get('font_family','') or '')
             self.zoom(int(self.settings.get('font_size',10))-self.font_size)
             if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
         except (ValueError,tk.TclError): pass
     def remember(self):
         self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers')}
-        self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
+        self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size; self.settings['font_family']=self.font_preference
         if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
             rec.update(offset=self.positions[self.index], view=[self.text.xview()[0],self.text.yview()[0]], params=self.active_params, signature=self.signature)
@@ -714,13 +726,60 @@ class App:
         lb.bind('<Double-1>',lambda e:go()); refresh()
     def home_view(self):
         self.text.xview_moveto(0); self.text.yview_moveto(0)
+    def set_terminal_font(self, size, preference):
+        size=max(6,min(30,int(size)))
+        font=terminal_font(self.root,size,preference)
+        self.font_size=size; self.font_preference=preference
+        self.base_font.configure(family=font.actual('family'),size=size)
+        for key,styled in self.fonts.items():
+            configure_cell_style(styled,self.base_font,*key)
+
     def zoom(self, delta):
-        self.font_size=max(6,min(30,self.font_size+delta))
-        self.base_font.configure(size=self.font_size)
-        if cell_width(self.base_font) is None:
-            replacement=terminal_font(self.root,self.font_size)
-            self.base_font.configure(family=replacement.actual('family'))
-        for key,font in self.fonts.items(): configure_cell_style(font,self.base_font,*key)
+        self.set_terminal_font(self.font_size+delta,self.font_preference)
+
+    def font_dialog(self):
+        self.playing=False
+        win=tk.Toplevel(self.root); win.title('Czcionka terminala'); win.transient(self.root)
+        body=ttk.Frame(win,padding=12); body.pack(fill='both',expand=True)
+        body.columnconfigure(1,weight=1)
+        name=tk.StringVar(value=self.font_preference or 'Auto')
+        size=tk.StringVar(value=str(self.font_size))
+        available=sorted({n for n in tkfont.families(self.root) if not n.startswith('@')},key=str.casefold)
+        # Use the inexpensive fixed metric as a prefilter; validate actual advances.
+        fixed=[]
+        for n in available:
+            probe=tkfont.Font(root=self.root,family=n,size=self.font_size)
+            if probe.metrics('fixed') and named_fixed_font(self.root,self.font_size,n): fixed.append(n)
+        ttk.Label(body,text='Nazwa czcionki').grid(row=0,column=0,sticky='w',padx=(0,8))
+        combo=ttk.Combobox(body,textvariable=name,values=['Auto']+fixed,width=32); combo.grid(row=0,column=1,sticky='ew')
+        ttk.Label(body,text='Rozmiar (6-30)').grid(row=1,column=0,sticky='w',pady=6)
+        ttk.Spinbox(body,from_=6,to=30,textvariable=size,width=8).grid(row=1,column=1,sticky='w')
+        preview_font=tkfont.Font(root=self.root,font=self.base_font)
+        preview=tk.Label(body,text='iiiiiiiiii | 0123456789\nWWWWWWWWWW | ABCDEFGHIJ\n    public class Matrix { }\n    | +-  Polish: '+chr(322)+chr(261)+chr(243),justify='left',anchor='w',font=preview_font,background='#111827',foreground='#eeeeee',padx=8,pady=8)
+        preview.grid(row=2,column=0,columnspan=2,sticky='ew',pady=6)
+        note=tk.StringVar(); ttk.Label(body,textvariable=note,wraplength=390).grid(row=3,column=0,columnspan=2,sticky='w')
+        def validate(*args):
+            try:
+                n=int(size.get()); requested=name.get().strip()
+                if not 6<=n<=30: raise ValueError('Rozmiar musi byc od 6 do 30.')
+                font=terminal_font(self.root,n) if requested.casefold()=='auto' else named_fixed_font(self.root,n,requested)
+                if font is None: raise ValueError('Czcionka niedostepna lub nie ma stalej szerokosci.')
+                preview_font.configure(family=font.actual('family'),size=n)
+                note.set('Uzywana: '+font.actual('family')+' | '+str(cell_width(font))+' px/znak')
+                return n,'' if requested.casefold()=='auto' else font.actual('family')
+            except (ValueError,tk.TclError) as e:
+                note.set(str(e)); return None
+        def apply():
+            result=validate()
+            if result is None: return
+            self.set_terminal_font(*result); self.remember(); win.destroy()
+        name.trace_add('write',validate); size.trace_add('write',validate)
+        buttons=ttk.Frame(body); buttons.grid(row=4,column=0,columnspan=2,sticky='e',pady=(10,0))
+        ttk.Button(buttons,text='Anuluj',command=win.destroy).pack(side='left',padx=4)
+        ttk.Button(buttons,text='Zastosuj',command=apply).pack(side='left')
+        win.bind('<Escape>',lambda e:win.destroy()); win.bind('<Return>',lambda e:apply())
+        validate(); win.grab_set(); combo.focus_set()
+
     def key_jump(self,event,n):
         if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Listbox,ttk.Scale)):return
         self.jump(n); return 'break'
@@ -765,7 +824,7 @@ class App:
         self.parallel_reset(); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v21')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v22')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.total=os.path.getsize(path)
