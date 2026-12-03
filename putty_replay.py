@@ -224,7 +224,7 @@ if __name__=='__main__' and len(sys.argv)>2 and sys.argv[1]=='--search-worker':
 try:
     import pyte
 except ImportError:
-    if __name__!='__main__' or (len(sys.argv)>1 and sys.argv[1]=='--segment-worker'):raise
+    if __name__!='__main__' or (len(sys.argv)>1 and sys.argv[1] in ('--segment-worker','--index-worker')):raise
     root = tk.Tk(); root.withdraw()
     messagebox.showerror('Brak biblioteki', 'Uruchom: python -m pip install pyte')
     raise SystemExit(1)
@@ -272,11 +272,17 @@ class Filter:
         self.pending = ''
     def feed(self, text, final=False):
         out = []
-        for ch in text:
+        i=0
+        while i<len(text):
             if self.state == 'text':
-                if ch == '\x1b': self.state = 'esc'; self.pending = ch
-                else: out.append(ch)
-            elif self.state in ('string', 'string_esc'):
+                stop=text.find('\x1b',i)
+                if stop<0:
+                    out.append(text[i:]); break
+                if stop>i:out.append(text[i:stop])
+                self.state='esc'; self.pending='\x1b'; i=stop+1
+                continue
+            ch=text[i]; i+=1
+            if self.state in ('string', 'string_esc'):
                 if ch in ('\x07', '\x18', '\x1a', '\x9c') or (self.state == 'string_esc' and ch == '\\'):
                     self.state = 'text'
                 else: self.state = 'string_esc' if ch == '\x1b' else 'string'
@@ -360,12 +366,25 @@ def contrast_fg(fg,bg):
 
 def row_data(line, columns):
     runs=[]; parts=[]; prev=None
-    for x in range(columns):
-        c=line[x]; style=(c.fg,c.bg,c.bold,c.italics,c.underscore,c.reverse,c.strikethrough)
+    def add(c, count=1):
+        nonlocal parts,prev
+        style=(c.fg,c.bg,c.bold,c.italics,c.underscore,c.reverse,c.strikethrough)
         if style!=prev and parts:
             runs.append((''.join(parts),prev)); parts=[]
-        parts.append(c.data); prev=style
-    if parts: runs.append((''.join(parts),prev))
+        parts.append(c.data*count); prev=style
+    if hasattr(line,'default') and len(line)<columns//2:
+        x=0
+        for key in sorted(k for k in line if 0<=k<columns):
+            if key>x:add(line.default,key-x)
+            add(line[key]); x=key+1
+        if x<columns:add(line.default,columns-x)
+    else:
+        for x in range(columns):
+            c=line[x]; style=(c.fg,c.bg,c.bold,c.italics,c.underscore,c.reverse,c.strikethrough)
+            if style!=prev and parts:
+                runs.append((''.join(parts),prev)); parts=[]
+            parts.append(c.data); prev=style
+    if parts:runs.append((''.join(parts),prev))
     return runs
 
 PALETTE={'black':'#000000','red':'#bb0000','green':'#00bb00','brown':'#bbbb00','yellow':'#bbbb00','blue':'#5555ff','magenta':'#bb00bb','cyan':'#00bbbb','white':'#dddddd','brightblack':'#777777','brightred':'#ff5555','brightgreen':'#55ff55','brightyellow':'#ffff55','brightblue':'#8888ff','brightmagenta':'#ff55ff','brightcyan':'#55ffff','brightwhite':'#ffffff'}
@@ -630,10 +649,12 @@ class FineReplay:
                 self.stream.feed(self.filter.feed(self.decoder.decode(block)))
                 self.offset+=len(block)
                 if self.offset==next_anchor and self.filter.state=='text' and not self.decoder.getstate()[0]:
-                    self.remember_anchor(self.offset,self.screen,self.decoder,self.stream)
-                    if self.disk_anchors is not None and self.offset%ANCHOR_STRIDE==0:
-                        try:store_anchor(self.disk_anchors,self.offset,self.screen,self.decoder,self.stream,1)
-                        except Exception:pass
+                    near_target=target-self.offset<=4*self.stride
+                    if near_target or self.offset%(4*ANCHOR_STRIDE)==0:
+                        self.remember_anchor(self.offset,self.screen,self.decoder,self.stream)
+                        if self.disk_anchors is not None and self.offset%ANCHOR_STRIDE==0:
+                            try:store_anchor(self.disk_anchors,self.offset,self.screen,self.decoder,self.stream,1)
+                            except Exception:pass
         if self.offset==self.total and not self.finalized:
             self.stream.feed(self.filter.feed(self.decoder.decode(b'',final=True),final=True)); self.finalized=True
         return self.offset==target
@@ -642,9 +663,56 @@ class FineReplay:
         return [row_data(self.screen.buffer[y],self.screen.columns) for y in range(self.screen.lines)]
 
 
+def encode_screen_rows(rows, cached):
+    """Rows are replaced, not mutated, by advance(); reuse their JSON bytes."""
+    result=[]; entries=[]
+    for i,row in enumerate(rows):
+        if i<len(cached) and cached[i][0] is row:encoded=cached[i][1]
+        else:encoded=json.dumps(row,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+        result.append(encoded); entries.append((row,encoded))
+    return b'['+b','.join(result)+b']',entries
+
+
+def plan_segments(total, points, allow_tail, occupied=()):
+    """Only close intervals with a known end state; never overlap active jobs."""
+    points=sorted({0,*[p for p in points if 0<p<total],*([total] if allow_tail and total else [])})
+    return [(a,b) for a,b in zip(points,points[1:])
+            if not any(a<y and b>x for x,y in occupied)]
+
+
+def covered_bytes(ranges, total):
+    """Union length, not sum: active and background caches can overlap."""
+    end=0; count=0
+    for a,b in sorted((max(0,a),min(total,b)) for a,b in ranges if b>a):
+        if b>max(end,a):count+=b-max(end,a)
+        end=max(end,b)
+    return count
+
+
+def write_progress(path, payload):
+    # Readers see complete JSON even while a subprocess updates it.
+    if path is None:return
+    tmp=path.with_suffix('.progress.tmp')
+    tmp.write_text(json.dumps(payload),encoding='utf-8')
+    try:os.replace(tmp,path)
+    except PermissionError:
+        # Windows may briefly lock the destination during a concurrent read.
+        tmp.unlink(missing_ok=True)
+
+
+def read_progress(path):
+    try:return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError,ValueError):return {}
+
+
+def worker_command(kind,args):
+    return ([sys.executable] if getattr(sys,'frozen',False) else
+            [sys.executable,str(Path(__file__).resolve())])+[kind,json.dumps(args)]
+
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v25'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v26'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -683,6 +751,7 @@ class App:
         ttk.Label(controls,text='Znaki/s').pack(side='left',padx=(12,4)); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000','10000','50000'],width=5,state='readonly').pack(side='left')
         info=ttk.Button(controls,image=self.icons['info'],command=self.info_dialog,style='Transport.TButton'); info.pack(side='right'); self.bind_hint(info,self.info_text)
         self.pos=ttk.Label(controls,text='Klatka: 0 / 0'); self.pos.pack(side='left',padx=12)
+        self.background_label=tk.StringVar(value='Tlo: -'); bg=ttk.Label(controls,textvariable=self.background_label); bg.pack(side='right',padx=6); self.bind_hint(bg,self.info_text)
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font='TkFixedFont',background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=terminal_font(root,10); self.text.configure(font=self.base_font); self.font_size=10; self.font_preference=""; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
@@ -716,7 +785,9 @@ class App:
         em=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Ustawienia',menu=em)
         em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
         em.add_command(label='Przeladuj z nowymi ustawieniami',command=self.reload,accelerator='Ctrl+R')
+        em.add_checkbutton(label='Analiza w tle',variable=self.preload,command=self.toggle_background)
         em.add_command(label='Wznow analize w tle',command=self.resume_background)
+        em.add_command(label='Wstrzymaj analize w tle',command=self.pause_background)
         em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
         em.add_command(label='Zarzadzaj cache...',command=self.manage_cache)
         fm.add_command(label='Wyczysc historie plikow',command=lambda:self.clear_history(False))
@@ -755,84 +826,120 @@ class App:
             rect(11,4,2,2); rect(11,8,2,5)
         return image
     def preload_tick(self):
-        # Single owner of emulator/cache/Tk state; bounded cooperative slices.
         try:
             self.parallel_tick()
-            if self.preload.get() and not self.preload_paused and (not self.busy or getattr(self,'job',(None,))[0] in ('fine','fast-search')) and self.source and not self.eof and (not int(self.workers.get()) or not getattr(self,'parallel_jobs',[])):
-                deadline=time.monotonic()+0.012
-                while not self.eof and time.monotonic()<deadline:
-                    self.advance()
+            parallel=int(self.workers.get())>0 and not getattr(self,'index_error','')
+            if self.preload.get() and not self.preload_paused and not parallel and (not self.busy or getattr(self,'job',(None,))[0] in ('fine','fast-search')) and self.source and not self.eof:
+                deadline=time.monotonic()+0.018
+                while not self.eof and time.monotonic()<deadline:self.advance()
                 self.update_frame_counter()
-                if not self.busy:self.status.set(f'Analiza w tle: {self.scanned/max(1,self.total):.1%}' if not self.eof else 'Analiza zakonczona.')
+                if not self.busy:self.status.set(f'Analiza sekwencyjna (biezacy fragment): {self.scanned/max(1,self.total):.1%}' if not self.eof else 'Analiza zakonczona.')
         except Exception as e:
-            self.preload_paused=True; self.status.set('Analiza w tle: '+str(e))
-        finally:self.root.after(25,self.preload_tick)
+            self.preload_paused=True; self.parallel_error=str(e); self.status.set('Analiza w tle: '+str(e))
+        finally:self.root.after(50,self.preload_tick)
+
     def parallel_reset(self,keep_active=False):
         self.parallel_pause()
         if getattr(self,'cache_shared',False):
             if keep_active:self.ensure_writable_cache()
             else:self.cache.close(); self.cache=None; self.cache_shared=False
         folder=getattr(self,'parallel_folder',None)
-        if folder: shutil.rmtree(folder,ignore_errors=True)
+        if folder:shutil.rmtree(folder,ignore_errors=True)
         self.parallel_folder=None; self.parallel_jobs=[]; self.parallel_ready={}; self.parallel_running={}; self.parallel_failed=set(); self.parallel_error=''; self.parallel_cache_bytes=0; self.last_cache_measure=-100
+        self.index_proc=None; self.index_done=False; self.index_error=''; self.index_progress={}; self.parallel_progress={}; self.last_parallel_poll=-100; self.index_started=0; self.worker_started={}
 
     def parallel_pause(self):
         running=getattr(self,'parallel_running',{})
-        for job,proc in list(running.items()):
+        processes=list(running.values())
+        index=getattr(self,'index_proc',None)
+        if index is not None:processes.append(index)
+        for proc in processes:
+            if proc.poll() is None:proc.terminate()
+        for proc in processes:
             if proc.poll() is None:
-                proc.terminate()
-                try: proc.wait(timeout=1)
-                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
-        running.clear()
+                try:proc.wait(timeout=.25)
+                except subprocess.TimeoutExpired:proc.kill(); proc.wait()
+        running.clear(); self.index_proc=None; self.parallel_progress={}; self.worker_started={}
 
     def parallel_plan(self):
-        # Only checkpoints that already exist can seed independent jobs.
-        points=sorted({0,self.total,*[x for x in self.checkpoint_offsets if 0<x<self.total]})
-        if len(points)<3:return
-        self.parallel_jobs=list(zip(points,points[1:]))
-        self.parallel_folder=Path(tempfile.mkdtemp(prefix='parallel-',dir=DATA_DIR))
+        if not self.path or not self.total or not self.preload.get() or self.preload_paused or not int(self.workers.get()):return
+        if self.parallel_folder is None:
+            self.parallel_folder=Path(tempfile.mkdtemp(prefix='parallel-',dir=DATA_DIR))
+        self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()) if self.cp_pct else []
+        self.parallel_jobs=plan_segments(self.total,self.checkpoint_offsets,self.index_done or not self.cp_pct,
+                                        (*self.parallel_running,*self.parallel_ready,*self.parallel_failed))
 
     def parallel_tick(self):
-        if not getattr(self,'parallel_folder',None):
-            if not getattr(self,'path',None) or not self.preload.get() or self.preload_paused or not int(self.workers.get()):return
-            self.parallel_plan()
-            if not getattr(self,'parallel_folder',None):return
+        if not getattr(self,'path',None) or not self.total:return
         if not self.preload.get() or self.preload_paused or not int(self.workers.get()):
-            self.parallel_pause(); return
+            if getattr(self,'parallel_running',{}) or getattr(self,'index_proc',None) is not None:self.parallel_pause()
+            return
+        now=time.monotonic()
+        if now-getattr(self,'last_parallel_poll',-100)<.20:return
+        self.last_parallel_poll=now
+        if not self.parallel_folder:self.parallel_plan()
+        if not self.parallel_folder:return
+        # First-pass indexer is a separate process. It saves only full checkpoints
+        # and counts frames; it does not compress/store images or temporary anchors.
+        indexbase=self.parallel_folder/'index'
+        progress=indexbase.with_suffix('.progress.json')
+        if self.index_proc is not None:
+            report=read_progress(progress)
+            if report:self.index_progress=report
+            rc=self.index_proc.poll()
+            if rc is not None:
+                self.index_proc=None
+                report=read_progress(progress) or self.index_progress
+                if rc==0 and report.get('done'):
+                    self.index_done=True; self.index_progress=report
+                else:
+                    try:detail=indexbase.with_suffix('.err').read_text(encoding='utf-8',errors='replace')[-1000:]
+                    except OSError:detail=''
+                    self.index_error=report.get('error') or detail or f'Indexer exit {rc}'
+        if self.cp_pct and not self.index_done and not self.index_error and self.index_proc is None:
+            # Resume the first pass at the last available checkpoint, not at zero.
+            args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'total':self.total,'base':str(indexbase),'cp_pct':self.cp_pct,'cp_step':self.cp_step}
+            try:
+                progress.unlink(missing_ok=True); self.index_progress={}; self.index_started=now
+                with indexbase.with_suffix('.err').open('wb') as err:
+                    self.index_proc=subprocess.Popen(worker_command('--index-worker',args),stdout=subprocess.DEVNULL,stderr=err)
+            except OSError as e:self.index_error=str(e)
+        # Discover checkpoint files written by the indexer on every poll.
         for job,proc in list(self.parallel_running.items()):
+            base=self.parallel_folder/str(job[0]); report=read_progress(base.with_suffix('.progress.json'))
+            if report:self.parallel_progress[job]=report
             rc=proc.poll()
             if rc is None:continue
-            del self.parallel_running[job]
-            base=self.parallel_folder/str(job[0])
+            del self.parallel_running[job]; self.worker_started.pop(job,None); self.parallel_progress.pop(job,None)
             try:
-                meta=json.loads(base.with_suffix('.json').read_text(encoding='utf-8'))
-                cache=base.with_suffix('.bin')
-                if rc:raise ValueError('worker failed')
+                if rc:raise ValueError(f'worker exit {rc}')
+                meta=json.loads(base.with_suffix('.json').read_text(encoding='utf-8')); cache=base.with_suffix('.bin')
                 validate_segment_meta(meta,job,cache.stat().st_size)
                 if job[1]<self.total and not base.with_suffix('.end').is_file():raise ValueError('Missing end state')
                 self.parallel_ready[job]=(meta,cache,cache.stat().st_size)
                 if self.frames:self.update_frame_counter()
             except (OSError,ValueError,KeyError) as e:
                 self.parallel_failed.add(job)
-                try:detail=base.with_suffix('.err').read_text(encoding='utf-8',errors='replace')[-600:]
+                try:detail=base.with_suffix('.err').read_text(encoding='utf-8',errors='replace')[-800:]
                 except OSError:detail=''
-                self.parallel_error=str(e)+((' | '+detail) if detail else '')
-            self.last_cache_measure=-100; self.draw_markers()
-        slots=max(0,int(self.workers.get())-len(self.parallel_running))
-        pending=[j for j in self.parallel_jobs if j not in self.parallel_ready and j not in self.parallel_running and j not in self.parallel_failed]
-        # Prefer the part of the log close to the visible position.
-        here=(getattr(self,'fine_offset',None) if getattr(self,'fine_offset',None) is not None else self.positions[self.index]) if self.frames else 0
+                self.parallel_error=str(e)+((' | '+(report.get('error') or detail)) if report.get('error') or detail else '')
+            self.last_cache_measure=-100
+        self.parallel_plan()
+        # The configured limit includes the indexer. A 2-process configuration
+        # can index and render simultaneously; after indexing, both render.
+        slots=max(0,int(self.workers.get())-len(self.parallel_running)-int(self.index_proc is not None))
+        pending=list(self.parallel_jobs)
+        here=self.visible_offset() if self.frames else 0
         pending.sort(key=lambda j: 0 if j[0]<=here<j[1] else min(abs(here-j[0]),abs(here-j[1])))
         for job in pending[:slots]:
-            base=self.parallel_folder/str(job[0])
-            args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'start':job[0],'end':job[1],'total':self.total,'base':str(base),'anchor_folder':str(self.anchor_folder) if self.anchor_folder else None,'cp_pct':self.cp_pct,'cp_step':self.cp_step}
+            base=self.parallel_folder/str(job[0]); base.with_suffix('.json').unlink(missing_ok=True); base.with_suffix('.progress.json').unlink(missing_ok=True); base.with_suffix('.end').unlink(missing_ok=True)
+            args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'start':job[0],'end':job[1],'total':self.total,'base':str(base),'anchor_folder':str(self.anchor_folder) if self.anchor_folder else None,'cp_pct':0,'cp_step':self.cp_step}
             try:
                 with base.with_suffix('.err').open('wb') as err:
-                    self.parallel_running[job]=subprocess.Popen(([sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, str(Path(__file__).resolve())]) + ['--segment-worker', json.dumps(args)],stdout=subprocess.DEVNULL,stderr=err)
+                    self.parallel_running[job]=subprocess.Popen(worker_command('--segment-worker',args),stdout=subprocess.DEVNULL,stderr=err)
+                self.worker_started[job]=now
             except OSError as e:self.parallel_failed.add(job); self.parallel_error=str(e)
-        if not self.parallel_running and not pending and self.parallel_failed:
-            # Keep completed ranges usable, but allow ordinary analysis again.
-            self.parallel_jobs=[]
+        self.draw_markers()
 
     def ensure_writable_cache(self):
         if not getattr(self,'cache_shared',False):return
@@ -917,8 +1024,9 @@ class App:
         position='Brak logu' if not self.frames else f'Pozycja: {self.visible_offset()/max(1,self.total):.2%} ({self.visible_offset():,} B) | fragment od {self.positions[0]/max(1,self.total):.2%}'
         extra=''
         if getattr(self,'parallel_folder',None):
-            extra=f'\nProcesy: {len(self.parallel_running)} / {self.workers.get()} | gotowe zakresy: {len(self.parallel_ready)} | nieudane: {len(self.parallel_failed)}'
+            extra='\n'+self.background_details()
             if getattr(self,'parallel_error',''):extra+='\nOstatni blad procesu: '+self.parallel_error
+            if getattr(self,'index_error',''):extra+='\nBlad indeksowania: '+self.index_error
         return position+'\n'+self.geometry_label.get()+'\n'+self.status.get()+'\n'+self.cache_label.get()+extra+('\n'+self.search_summary if self.search_summary else '')
     def info_dialog(self):
         messagebox.showinfo('Informacje',self.info_text(),parent=self.root)
@@ -949,8 +1057,15 @@ class App:
         if self.frames:
             a=left+span*self.positions[0]/self.total; b=left+span*min(self.scanned,self.total)/self.total
             c.create_rectangle(left,8,w-8,14,fill='#c5c5c5',outline=''); c.create_rectangle(a,8,b,14,fill='#839d85',outline='')
+        for (start,end),progress in getattr(self,'parallel_progress',{}).items():
+            stop=min(end,max(start,progress.get('offset',start)))
+            if stop>start:c.create_rectangle(left+span*start/self.total,9,left+span*stop/self.total,13,fill='#d5ac70',outline='')
         for start,end in getattr(self,'parallel_ready',{}):
             c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#839d85',outline='')
+        report=getattr(self,'index_progress',{})
+        if report:
+            offset=min(self.total,max(0,report.get('offset',0)))
+            c.create_line(left,5,left+span*offset/self.total,5,fill='#526f9b',width=2)
         if self.search_range is not None:
             lo,hi=self.search_range
             c.create_line(left+span*lo/self.total,15,left+span*hi/self.total,15,fill='#9755a3',width=2)
@@ -1037,12 +1152,13 @@ class App:
                 folder=getattr(self,'parallel_folder',None)
                 self.parallel_cache_bytes=sum(p.stat().st_size for p in folder.iterdir() if p.is_file()) if folder else 0
                 self.disk_cache_bytes=sum(p.stat().st_size for p in CACHE_DIR.rglob('*.cp')) if CACHE_DIR.exists() else 0; self.last_cache_measure=now
+                anchor=getattr(self,'anchor_folder',None)
+                self.anchor_cache_bytes=sum(p.stat().st_size for p in anchor.glob('*.cp') if p.is_file()) if anchor else 0
                 self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()) if hasattr(self,'cp_dir') else []
                 self.draw_markers()
             temporary=self.frames[-1][1]+self.frames[-1][2] if self.frames and not getattr(self,'cache_shared',False) else 0
             temporary+=getattr(self,'parallel_cache_bytes',0)
-            if getattr(self,'anchor_folder',None):
-                temporary+=sum(p.stat().st_size for p in self.anchor_folder.glob('*.cp') if p.is_file())
+            temporary+=getattr(self,'anchor_cache_bytes',0)
             plain=getattr(self,'plain_folder',None)
             if plain is not None:
                 try:temporary+=(plain/'plain.bin').stat().st_size
@@ -1052,16 +1168,18 @@ class App:
     def resume_background(self):
         self.preload.set(True); self.preload_paused=False
         # Retry failed tasks only on explicit request; retain successful caches.
-        if getattr(self,'parallel_failed',None):
-            for j in self.parallel_failed:
-                if j not in self.parallel_jobs:self.parallel_jobs.append(j)
-            self.parallel_failed.clear(); self.parallel_error=''
+        if getattr(self,'parallel_failed',None):self.parallel_failed.clear()
+        self.parallel_error=''; self.index_error=''; self.last_parallel_poll=-100
         self.status.set('Wznowiono analize w tle.')
+    def pause_background(self):
+        self.preload_paused=True; self.parallel_pause(); self.status.set('Wstrzymano analize w tle.')
+    def toggle_background(self):
+        if self.preload.get():self.resume_background()
+        else:self.pause_background()
     def stop(self):
+        foreground=self.playing or self.busy
         self.playing=False; self.cancel.set()
-        # Cancel a foreground search/preview without killing independent workers.
-        if self.busy and getattr(self,'job',(None,))[0] in ('fast-search','search','fine'):return
-        self.preload_paused=True; self.parallel_pause()
+        if not foreground:self.pause_background()
     def find_dialog(self):
         if self.busy or not self.frames:return
         self.playing=False
@@ -1099,7 +1217,6 @@ class App:
         if self.plain_folder is not None:shutil.rmtree(self.plain_folder,ignore_errors=True); self.plain_folder=None
 
     def start_fast_search(self,direction,fresh,entire=False):
-        self.preload_paused=False
         origin=self.visible_offset(); key=(self.path,self.query.get(),self.search_mode.get(),self.search_regex.get(),self.search_case.get())
         previous=self.last_fast_hit
         boundary=(0 if direction>0 else self.total) if entire else origin
@@ -1384,7 +1501,6 @@ class App:
         try:
             # A fine preview can use an existing rendered frame only at its exact offset.
             # For intervening positions it needs a full emulator state (anchors/checkpoints).
-            self.preload_paused=False
             target=max(0,min(self.total,int(target)))
             rows=self.cached_rows_at(target)
             if rows is not None:
@@ -1403,7 +1519,7 @@ class App:
             # at a safe earlier boundary. Avoid starting from zero needlessly.
             if self.scanned<=target and self.scanned not in self.fine_replay.anchors and not self.eof and self.filter.state=='text' and not self.decoder.getstate()[0]:
                 self.fine_replay.remember_anchor(self.scanned,self.screen,self.decoder,self.stream)
-            self.fine_target=self.fine_replay.begin(target)
+            self.fine_target=self.fine_replay.begin(target); self.last_fine_recheck=time.monotonic()
             self.cancel.clear(); self.busy=True; self.job=('fine',self.fine_target)
             self.root.after(1,self.fine_work)
         except Exception as e:
@@ -1412,6 +1528,9 @@ class App:
         try:
             if self.cancel.is_set():
                 self.busy=False; self.playing=False; self.slider.set(self.visible_offset()); self.update_frame_counter(); self.status.set('Przerwano krok bajtowy.'); return
+            now=time.monotonic()
+            if self.fine_target-self.fine_replay.offset>262144 and now-getattr(self,'last_fine_recheck',0)>.25:
+                self.fine_replay.begin(self.fine_target); self.last_fine_recheck=now
             if self.fine_replay.advance_to(self.fine_target,time.monotonic()+0.025):
                 self.fine_rows=self.fine_replay.rows(); self.fine_offset=self.fine_target
                 self.busy=False; self.slider.set(self.fine_offset); self.render_rows(self.fine_rows)
@@ -1465,7 +1584,7 @@ class App:
         if getattr(self,"tokens",None) is not None:self.tokens.close()
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v25')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v26')
         self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None; self.last_fast_hit=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
@@ -1519,7 +1638,7 @@ class App:
     def manage_cache(self):
         if self.busy:
             messagebox.showinfo('Cache','Najpierw zatrzymaj analize.',parent=self.root); return
-        self.stop()
+        self.stop(); self.pause_background()
         win=tk.Toplevel(self.root); win.title('Zarzadzanie checkpointami'); win.geometry('920x410'); win.transient(self.root)
         ttk.Label(win,text='Usuwanie dotyczy tylko checkpointow. Zamknij inne instancje przed czyszczeniem.').pack(anchor='w',padx=8,pady=8)
         panel=ttk.Frame(win); panel.pack(fill='both',expand=True,padx=8)
@@ -1569,6 +1688,7 @@ class App:
 
     def maybe_checkpoint(self):
         if not self.cp_pct or not self.scanned or self.scanned % self.block_size:return
+        if hasattr(self,'root') and self.preload.get() and int(self.workers.get()) and not self.preload_paused and not getattr(self,'index_error',''):return
         slot, delta = divmod(self.scanned, self.cp_step)
         # One checkpoint per fixed byte interval, in its first half only.
         # Unsafe boundaries may be skipped, never pushed against the next slot.
@@ -1579,7 +1699,7 @@ class App:
         self.cp_next=slot+1
         try:
             state=freeze_state(self.screen.__dict__)
-            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8, self.frame_base+len(self.frames)-1),protocol=4),3)
+            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8, self.frame_base+getattr(self,'index_frame_count',len(self.frames))-1),protocol=4),1)
             self.cp_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
             meta=self.cp_dir/'owner.json'; mt=meta.with_suffix(f'.{os.getpid()}.tmp'); mt.write_text(json.dumps({'path':self.path,'params':self.active_params},ensure_ascii=False),encoding='utf-8'); os.replace(mt,meta)
             path=self.cp_dir/(str(self.scanned)+'.cp'); tmp=path.with_suffix(f'.{os.getpid()}.tmp'); tmp.write_bytes(data); os.replace(tmp,path)
@@ -1591,7 +1711,9 @@ class App:
         except Exception as e:
             self.cp_error=str(e)
             if hasattr(self,'status'):self.status.set('Checkpoint: '+str(e))
-            else:print('Checkpoint: '+str(e),file=sys.stderr)
+            else:
+                print('Checkpoint: '+str(e),file=sys.stderr)
+                if getattr(self,'index_only',False):raise
         self.last_cache_measure=-100
     def seek_checkpoint(self,target):
         choices=[]
@@ -1633,7 +1755,7 @@ class App:
                 if tail:yield end,tail,True,True
     def append_frame(self,pos,text):
         self.ensure_writable_cache()
-        raw=zlib.compress(json.dumps(text,ensure_ascii=False,separators=(',',':')).encode('utf-8'),1); self.cache.seek(0,2); off=self.cache.tell(); self.cache.write(raw)
+        encoded,self.encoded_rows=encode_screen_rows(text,getattr(self,'encoded_rows',[])); raw=zlib.compress(encoded,1); self.cache.seek(0,2); off=self.cache.tell(); self.cache.write(raw)
         self.frames.append((pos,off,len(raw))); self.positions.append(pos); self.prev=list(text)
     def advance(self):
         if self.extend_ready():return True
@@ -1660,8 +1782,42 @@ class App:
                 except Exception:pass
             self.maybe_checkpoint()
         return True
+    def ready_bytes(self):
+        ranges=list(getattr(self,'parallel_ready',{}))
+        if self.frames:ranges.append((self.positions[0],self.scanned))
+        return covered_bytes(ranges,self.total)
+
+    def background_details(self):
+        total=max(1,self.total); report=getattr(self,'index_progress',{}); done=getattr(self,'index_done',False)
+        indexed=self.total if done else int(report.get('offset',0))
+        running=len(getattr(self,'parallel_running',{})); index=int(getattr(self,'index_proc',None) is not None)
+        ready=self.ready_bytes(); lines=[f'Gotowy cache: {ready:,} / {self.total:,} B ({ready/total:.1%})',
+            f'Indeks checkpointow: {indexed:,} / {self.total:,} B ({indexed/total:.1%}) | {len(getattr(self,"checkpoint_offsets",[]))} punktow',
+            f'Procesy: {running+index}/{self.workers.get()} (indeks {index}, klatki {running}) | gotowe zakresy: {len(getattr(self,"parallel_ready",{}))} | bledy: {len(getattr(self,"parallel_failed",{}))}']
+        if report.get('rate') is not None:lines.append(f'Indeks: {report["rate"]/1048576:.2f} MiB/s | ostatni raport {max(0,time.time()-report.get("time",time.time())):.1f} s temu')
+        for (start,end),r in sorted(getattr(self,'parallel_progress',{}).items()):
+            off=r.get('offset',start); lines.append(f'Klatki {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {r.get("rate",0)/1048576:.2f} MiB/s | raport {max(0,time.time()-r.get("time",time.time())):.1f} s temu')
+        return '\n'.join(lines)
+
+    def update_background_label(self):
+        if not self.path or not self.total:self.background_label.set('Tlo: -'); return
+        ready=self.ready_bytes()/self.total; report=getattr(self,'index_progress',{}); indexed=1. if getattr(self,'index_done',False) else report.get('offset',0)/self.total
+        running=len(getattr(self,'parallel_running',{}))+int(getattr(self,'index_proc',None) is not None)
+        if not self.preload.get():label='Tlo: wyl.'
+        elif self.preload_paused:label='Tlo: pauza'
+        elif getattr(self,'index_error','') or getattr(self,'parallel_failed',set()):label=f'Tlo: blad | gotowe {ready:.0%}'
+        elif ready>=1:label='Tlo: gotowe 100%'
+        elif not int(self.workers.get()):label=f'Tlo: {ready:.1%}'
+        else:
+            label=(f'Indeks {indexed:.1%} | ' if self.cp_pct else '')+f'Cache {ready:.1%} | {running} proc.'
+            stamps=[report.get('time',0) or getattr(self,'index_started',0)+time.time()-time.monotonic()] if getattr(self,'index_proc',None) is not None else []
+            for j in getattr(self,'parallel_running',{}):
+                stamps.append(getattr(self,'parallel_progress',{}).get(j,{}).get('time',0) or getattr(self,'worker_started',{}).get(j,time.monotonic())+time.time()-time.monotonic())
+            if stamps and time.time()-max(stamps)>10:label+=' | brak postepu >10s'
+        self.background_label.set(label)
+
     def poll(self):
-        self.update_cache_label(); self.play_button.configure(image=self.icons['pause' if self.playing else 'play']); self.root.after(150,self.poll)
+        self.update_cache_label(); self.update_background_label(); self.play_button.configure(image=self.icons['pause' if self.playing else 'play']); self.root.after(150,self.poll)
     def styled_frame(self,i):
         _,off,size=self.frames[i]; self.cache.seek(off); return json.loads(zlib.decompress(self.cache.read(size)))
     def frame(self,i):
@@ -1729,14 +1885,13 @@ class App:
         self.slider_pending=self.root.after(500,go)
     def request(self,kind,target):
         if self.busy or not self.frames:return
-        self.preload_paused=False
         if kind=='index' and getattr(self,'fine_offset',None) is not None:
             kind,target='step',(self.fine_offset,target-self.index)
         position=target if kind=='byte' else target[0] if kind=='step' else getattr(self,'search_start',self.search_origin) if kind=='search' else None
         if position is not None:
             if position<self.positions[0] or position>self.scanned:
                 if not self.activate_ready(position): self.seek_checkpoint(position)
-        self.busy=True; self.cancel.clear(); self.job=(kind,target); self.search_cursor=self.index; self.inside=False
+        self.busy=True; self.cancel.clear(); self.job=(kind,target); self.search_cursor=self.index; self.inside=False; self.last_seek_recheck=0
         self.root.after(1,self.work)
 
     def mark_searched(self,offset):
@@ -1815,6 +1970,10 @@ class App:
     def work(self):
         deadline=time.monotonic()+0.025; kind,target=self.job; result=None; done=False
         try:
+            # Keep long seeks opportunistic; never skip any range in screen search.
+            if kind=='byte' and not self.cancel.is_set() and target>self.scanned+262144 and time.monotonic()-getattr(self,'last_seek_recheck',0)>.25:
+                self.last_seek_recheck=time.monotonic()
+                if not self.activate_ready(target):self.seek_checkpoint(target)
             while time.monotonic()<deadline and not self.cancel.is_set():
                 if kind=='step':
                     offset,n=target
@@ -1935,6 +2094,40 @@ def read_checkpoint(path):
     return payload
 
 
+def index_worker(args):
+    a=App.__new__(App); a.path=args['path']; a.active_params=args['params']; a.total=args['total']; base=Path(args['base']); cp=Path(args['cp_dir']); progress=base.with_suffix('.progress.json')
+    start=0; a.index_only=True; a.index_frame_count=1; a.frame_base=1
+    st=os.stat(a.path)
+    if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed')
+    c,r=int(a.active_params['cols']),int(a.active_params['rows']); a.screen=Terminal(c,r); a.decoder=codecs.getincrementaldecoder(a.active_params['enc'])(errors='replace'); a.filter=Filter(); utf8=not a.active_params['graphics']
+    for offset,path in sorted(safe_anchor_files(cp,a.total),reverse=True):
+        try:
+            state,dec,utf8_saved,number=read_checkpoint(path)
+            if (state['columns'],state['lines'])!=(c,r):continue
+            a.screen.__dict__.update(thaw_state(state,c,r)); a.decoder.setstate(dec); utf8=utf8_saved; a.frame_base=number; start=offset; break
+        except Exception:continue
+    a.stream=pyte.Stream(a.screen); a.stream.use_utf8=utf8; a.block_size=int(a.active_params['batch']); a.cp_pct=int(args['cp_pct']); a.cp_step=int(args['cp_step']); a.cp_dir=cp; a.cp_next=start//a.cp_step+1; a.cp_error=None; a.anchor_folder=None; a.frames=[]; a.positions=[]; a.prev=None; a.scanned=start; a.eof=False; a.last_vim_frame=start; a.first_render=True
+    def count_frame(pos,rows):
+        a.index_frame_count+=1; a.prev=list(rows)
+    # Initial frame already counted in the checkpoint (or frame 1 at offset 0).
+    a.append_frame=count_frame
+    a.lines_cache=[row_data(a.screen.buffer[y],c) for y in range(r)]; a.prev=list(a.lines_cache)
+    began=time.monotonic(); last=0
+    def report(done=False):
+        write_progress(progress,{'offset':a.scanned,'start':start,'end':a.total,'frame':a.frame_base+a.index_frame_count-1,'rate':(a.scanned-start)/max(.001,time.monotonic()-began),'time':time.time(),'done':done})
+    report()
+    with open(a.path,'rb') as a.source:
+        a.source.seek(start); a.tokens=a.token_stream()
+        while not a.eof:
+            a.advance()
+            if time.monotonic()-last>=.25:
+                report(); last=time.monotonic()
+        a.tokens.close()
+    st=os.stat(a.path)
+    if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed')
+    report(True)
+
+
 def segment_worker(args):
     a=App.__new__(App); a.path=args['path']; a.active_params=args['params']; a.total=args['total']; start,end=args['start'],args['end']; a.replay_end=end; base=Path(args['base']); cp=Path(args['cp_dir'])
     st=os.stat(a.path)
@@ -1951,8 +2144,15 @@ def segment_worker(args):
     a.stream=pyte.Stream(a.screen); a.stream.use_utf8=utf8; a.block_size=int(a.active_params['batch']); a.cp_pct=int(args.get('cp_pct',0)) if end==a.total else 0; a.cp_dir=cp; a.cp_step=int(args.get('cp_step',max(1,a.block_size))); a.cp_next=start//a.cp_step+1; a.cp_error=None; a.anchor_folder=Path(args['anchor_folder']) if args.get('anchor_folder') else None; a.anchor_slot=start//ANCHOR_STRIDE-1; a.frames=[]; a.positions=[]; a.prev=None; a.scanned=start; a.eof=False; a.last_vim_frame=start; a.first_render=True
     with open(a.path,'rb') as a.source, open(base.with_suffix('.bin'),'w+b') as a.cache:
         a.source.seek(start); a.tokens=a.token_stream(); a.lines_cache=[row_data(a.screen.buffer[y],c) for y in range(r)]; a.append_frame(start,a.lines_cache)
-        while not a.eof and (a.scanned<end or end==a.total):a.advance()
-        a.tokens.close()
+        progress=base.with_suffix('.progress.json'); began=time.monotonic(); last=0
+        def report(done=False):
+            write_progress(progress,{'offset':a.scanned,'start':start,'end':end,'rate':(a.scanned-start)/max(.001,time.monotonic()-began),'time':time.time(),'done':done})
+        report()
+        while not a.eof and (a.scanned<end or end==a.total):
+            a.advance()
+            if time.monotonic()-last>=.25:
+                report(); last=time.monotonic()
+        a.tokens.close(); report(True)
         if end<a.total:
             if a.scanned!=end or a.frame_base+len(a.frames)-1!=expected[3]:raise ValueError('Checkpoint frame mismatch')
             expected_screen=Terminal(c,r); expected_screen.__dict__.update(thaw_state(expected[0],c,r))
@@ -1963,8 +2163,17 @@ def segment_worker(args):
     tmp=base.with_suffix('.tmp'); tmp.write_text(json.dumps({'base':a.frame_base,'end':end,'frames':a.frames}),encoding='utf-8'); os.replace(tmp,base.with_suffix('.json'))
 
 if __name__=='__main__':
-    if len(sys.argv)>2 and sys.argv[1]=='--segment-worker':
-        segment_worker(json.loads(sys.argv[2])); sys.exit(0)
+    if len(sys.argv)>2 and sys.argv[1] in ('--segment-worker','--index-worker'):
+        args=json.loads(sys.argv[2])
+        if sys.argv[1]=='--index-worker':
+            try:index_worker(args)
+            except Exception as e:
+                write_progress(Path(args['base']).with_suffix('.progress.json'),{'error':str(e),'time':time.time()}); raise
+        else:
+            try:segment_worker(args)
+            except Exception as e:
+                write_progress(Path(args['base']).with_suffix('.progress.json'),{'error':str(e),'time':time.time()}); raise
+        sys.exit(0)
     root=tk.Tk(); app=App(root)
     if len(sys.argv)>1:
         root.wait_visibility()
