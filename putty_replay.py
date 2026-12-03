@@ -1,4 +1,5 @@
 import codecs
+import time
 import os
 import re
 import threading
@@ -20,7 +21,7 @@ TOKENS = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - odtwarzacz logow'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Fast Replay v3'); root.geometry('1100x750')
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         top = ttk.Frame(root, padding=8); top.pack(fill='x')
         ttk.Button(top, text='Otworz log', command=self.open).pack(side='left')
@@ -31,7 +32,10 @@ class App:
         controls=ttk.Frame(root,padding=(8,0)); controls.pack(fill='x')
         for label, action in [('<< 100',lambda:self.jump(-100)),('< 1',lambda:self.jump(-1)),('Play / Pause',self.toggle),('1 >',lambda:self.jump(1)),('100 >>',lambda:self.jump(100))]:
             ttk.Button(controls,text=label,command=action).pack(side='left',padx=2)
-        self.speed=tk.StringVar(value='10'); ttk.Label(controls,text='Klatki/s').pack(side='left',padx=5); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100'],width=5,state='readonly').pack(side='left')
+        self.speed=tk.StringVar(value='100'); ttk.Label(controls,text='Klatki/s').pack(side='left',padx=5); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000'],width=5,state='readonly').pack(side='left')
+        self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
+        ttk.Label(controls,text='B/klatke').pack(side='left',padx=4); ttk.Combobox(controls,textvariable=self.batch,values=['32','64','128','256','512','1024','4096'],width=5,state='readonly').pack(side='left')
+        ttk.Checkbutton(top,text='DEC graphics',variable=self.graphics).pack(side='left',padx=5)
         self.pos=ttk.Label(controls,text='0 / 0'); self.pos.pack(side='right')
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=10,pady=5); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         search=ttk.Frame(root,padding=8); search.pack(fill='x'); self.query=tk.StringVar(); ttk.Label(search,text='Szukaj tekstu:').pack(side='left'); e=ttk.Entry(search,textvariable=self.query); e.pack(side='left',fill='x',expand=True,padx=5); e.bind('<Return>',lambda _:self.search(1)); ttk.Button(search,text='Wstecz',command=lambda:self.search(-1)).pack(side='left'); ttk.Button(search,text='Dalej',command=lambda:self.search(1)).pack(side='left'); ttk.Button(search,text='Przerwij',command=self.cancel.set).pack(side='right')
@@ -50,19 +54,17 @@ class App:
         if self.cache: self.cache.close()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(); self.total=os.path.getsize(path)
         self.frames=[]; self.positions=[]; self.index=0; self.scanned=0; self.eof=False; self.prev=None
-        self.screen=pyte.Screen(c,r); self.stream=pyte.Stream(self.screen); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
-        self.tokens=self.token_stream(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,'\n'.join(self.screen.display)); self.show(0)
+        self.screen=pyte.Screen(c,r); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
+        self.block_size=int(self.batch.get()); self.tokens=self.token_stream(); self.lines_cache=['']*r; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,'\n'.join(self.screen.display)); self.show(0)
         self.status.set('Log otwarty. Analiza na zadanie.'); self.request('index',1)
     def token_stream(self):
-        # Feed raw bytes incrementally; pyte and the decoder preserve partial sequences across blocks.
-        pattern=re.compile(TOKENS.pattern.encode('ascii'),re.S)
+        # Decode incrementally and let pyte maintain its own parser state.
         offset=0
         while True:
-            block=self.source.read(65536)
+            block=self.source.read(self.block_size)
             if not block: break
-            for m in pattern.finditer(block):
-                yield offset+m.end(),self.decoder.decode(m.group())
             offset+=len(block)
+            yield offset,self.decoder.decode(block)
         tail=self.decoder.decode(b'',final=True)
         if tail: yield offset,tail
     def append_frame(self,pos,text):
@@ -72,10 +74,19 @@ class App:
         try: pos,token=next(self.tokens)
         except StopIteration: self.eof=True; self.scanned=self.total; return False
         self.scanned=pos; self.stream.feed(token)
-        if self.screen.dirty:
-            current='\n'.join(line.rstrip() for line in self.screen.display)
+        if self.screen.dirty or self.first_render:
+            if len(self.lines_cache)!=self.screen.lines or self.first_render:
+                self.lines_cache=['']*self.screen.lines
+                dirty=range(self.screen.lines)
+            else:
+                dirty=self.screen.dirty
+            for y in dirty:
+                if 0<=y<self.screen.lines:
+                    line=self.screen.buffer[y]
+                    self.lines_cache[y]=''.join(line[x].data for x in range(self.screen.columns)).rstrip()
+            current='\n'.join(self.lines_cache)
             if current!=self.prev: self.append_frame(pos,current)
-            self.screen.dirty.clear()
+            self.screen.dirty.clear(); self.first_render=False
         return True
     def poll(self):
         self.root.after(80,self.poll)
@@ -130,7 +141,7 @@ class App:
                 self.status.set(('Przerwano. ' if self.cancel.is_set() else 'Nie znaleziono. ' if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.')
                 if self.playing:
                     if self.eof and self.index>=len(self.frames)-1:self.playing=False
-                    else:self.root.after(max(10,1000//int(self.speed.get())),self.tick)
+                    else:self.root.after(1,self.tick)
             else:
                 self.status.set(f'Analiza na zadanie: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} klatek.'); self.root.after(1,self.work)
         except Exception as e:
@@ -140,9 +151,16 @@ class App:
     def toggle(self):
         if not self.frames:return
         self.playing=not self.playing
-        if self.playing and not self.busy:self.tick()
+        if self.playing:
+            self.play_clock=time.monotonic()
+            if not self.busy:self.tick()
     def tick(self):
-        if self.playing and not self.busy:self.request('index',self.index+1)
+        if self.playing and not self.busy:
+            now=time.monotonic(); speed=int(self.speed.get()); elapsed=now-self.play_clock
+            if elapsed<max(1/speed,1/30):
+                self.root.after(max(1,int(1000*(max(1/speed,1/30)-elapsed))),self.tick); return
+            count=max(1,int(elapsed*speed)); self.play_clock=now
+            self.request('index',self.index+min(count, max(1,speed//5)))
     def search(self,direction):
         term=self.query.get().casefold()
         if self.busy or not self.frames or not term:return
