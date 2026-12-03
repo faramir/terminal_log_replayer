@@ -1,4 +1,9 @@
 import codecs
+import hashlib
+import pickle
+import io
+from pathlib import Path
+from importlib.metadata import version
 import json
 import copy
 import tkinter.font as tkfont
@@ -76,6 +81,47 @@ class Terminal(pyte.Screen):
             self.dirty.update(range(self.lines))
         super().reset_mode(*modes,**kwargs)
 
+# Only locally generated checkpoints are read, with a restricted unpickler.
+class CheckpointReader(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == 'pyte.screens' and name in ('Char','Cursor','Savepoint','Margins','StaticDefaultDict'):
+            return getattr(pyte.screens,name)
+        raise pickle.UnpicklingError('Unsupported checkpoint type: '+module+'.'+name)
+
+def freeze_state(state):
+    result=dict(state)
+    result['buffer']={y:(line.default,dict(line)) for y,line in state['buffer'].items()}
+    if result.get('main_state') is not None: result['main_state']=freeze_state(result['main_state'])
+    return result
+
+def thaw_state(state, cols, rows):
+    result=dict(state); buffer=Terminal(cols,rows).buffer
+    for y,(default,cells) in state['buffer'].items():
+        line=buffer[y]; line.default=default; line.update(cells)
+    result['buffer']=buffer
+    if result.get('main_state') is not None: result['main_state']=thaw_state(result['main_state'],cols,rows)
+    return result
+
+THEMES={
+ 'Dark': ('#111827','#e5e7eb',{}),
+ 'Light': ('#fafafa','#222222',dict(black='#111111',white='#555555',red='#a00000',green='#16702b',blue='#163ca5',brown='#886000',yellow='#886000',magenta='#8c237b',cyan='#00717a',brightblue='#2545b0',brightgreen='#16702b',brightyellow='#886000',brightwhite='#333333')),
+ 'Dracula': ('#282a36','#f8f8f2',dict(blue='#bd93f9',green='#50fa7b',brown='#f1fa8c',yellow='#f1fa8c',red='#ff5555',cyan='#8be9fd',magenta='#ff79c6')),
+ 'Solarized Dark': ('#002b36','#93a1a1',dict(blue='#268bd2',green='#859900',brown='#b58900',yellow='#b58900',red='#dc322f',cyan='#2aa198',magenta='#d33682')),
+ 'Original': ('#000000','#dddddd',{})}
+
+def contrast_fg(fg,bg):
+    def lum(c):
+        v=[int(c[i:i+2],16)/255 for i in (1,3,5)]
+        return sum(w*(x/12.92 if x<=.04045 else ((x+.055)/1.055)**2.4) for w,x in zip((.2126,.7152,.0722),v))
+    def ratio(a,b):
+        x,y=sorted((lum(a),lum(b))); return (y+.05)/(x+.05)
+    if ratio(fg,bg)>=4.5: return fg
+    target=max(('#000000','#ffffff'),key=lambda c:ratio(c,bg))
+    for i in range(1,21):
+        c='#'+''.join(f'{round(int(fg[j:j+2],16)*(1-i/20)+int(target[j:j+2],16)*i/20):02x}' for j in (1,3,5))
+        if ratio(c,bg)>=4.5:return c
+    return target
+
 def row_data(line, columns):
     runs=[]; parts=[]; prev=None
     for x in range(columns):
@@ -109,7 +155,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v8'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v9'); root.geometry('1100x750')
         self.settings_path=os.path.join(os.path.expanduser('~'),'.putty-replay.json'); self.path=None
         try:
             with open(self.settings_path,encoding='utf-8') as f: self.settings=json.load(f)
@@ -136,7 +182,14 @@ class App:
         viewbar=ttk.Frame(root,padding=(8,0)); viewbar.pack(fill='x'); self.geometry_label=tk.StringVar(value='237 x 64'); ttk.Label(viewbar,textvariable=self.geometry_label).pack(side='left'); ttk.Button(viewbar,text='A-',command=lambda:self.zoom(-1)).pack(side='left',padx=5); ttk.Button(viewbar,text='A+',command=lambda:self.zoom(1)).pack(side='left'); ttk.Button(viewbar,text='Lewy gorny rog',command=self.home_view).pack(side='left',padx=5)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); ttk.Label(root,textvariable=self.status,padding=8).pack(fill='x'); root.after(80,self.poll)
-        self.restore_preferences()
+        self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False)
+        options=ttk.Frame(root,padding=(8,2)); options.pack(fill='x',before=pane)
+        ttk.Label(options,text='Motyw').pack(side='left'); themebox=ttk.Combobox(options,textvariable=self.theme,values=list(THEMES),state='readonly',width=16); themebox.pack(side='left'); themebox.bind('<<ComboboxSelected>>',lambda e:self.apply_theme())
+        ttk.Checkbutton(options,text='Kontrast',variable=self.contrast,command=self.apply_theme).pack(side='left',padx=6)
+        ttk.Label(options,text='Checkpoint %').pack(side='left'); ttk.Combobox(options,textvariable=self.checkpoints,values=['0','1','2','5','10'],width=4,state='readonly').pack(side='left')
+        ttk.Checkbutton(options,text='Vim (przy nastepnym otwarciu)',variable=self.vim).pack(side='left',padx=6)
+        ttk.Button(options,text='Usun checkpointy',command=self.clear_checkpoints).pack(side='right')
+        self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
         fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
         fm.add_command(label='Otworz...',command=self.open,accelerator='Ctrl+O')
@@ -149,7 +202,7 @@ class App:
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
         root.after(10000,self.autosave)
     def restore_preferences(self):
-        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry'):
+        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
@@ -157,9 +210,9 @@ class App:
             if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
         except (ValueError,tk.TclError): pass
     def remember(self):
-        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry')}
+        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim')}
         self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
-        if self.path and self.frames:
+        if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
             rec.update(offset=self.positions[self.index], view=[self.text.xview()[0],self.text.yview()[0]], params=self.active_params, signature=self.signature)
         try:
@@ -214,7 +267,7 @@ class App:
         for font in self.fonts.values(): font.configure(size=self.font_size)
     def open(self,path=None):
         if self.busy:return
-        if path is None: path=filedialog.askopenfilename(initialdir=os.path.dirname(self.path or (self.settings['recent'][0] if self.settings['recent'] else os.path.expanduser('~')+'/x')),filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')])
+        if path is None: path=filedialog.askopenfilename(initialdir=os.getcwd(),filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')])
         if not path:return
         path=os.path.abspath(path); self.remember()
         try:
@@ -224,7 +277,8 @@ class App:
         if rec.get('signature')!=signature: rec={}; self.settings['files'][path]=rec
         resume=rec.get('offset',0)
         if resume and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?'):resume=0
-        for key,value in rec.get('params',{}).items():getattr(self,key).set(value)
+        for key,value in rec.get('params',{}).items():
+            if key != 'vim':getattr(self,key).set(value)
         try:
             c,r=int(self.cols.get()),int(self.rows.get()); enc=self.enc.get(); codecs.lookup(enc)
             if self.auto_geometry.get():
@@ -238,17 +292,74 @@ class App:
         self.playing=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry')}
+        self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(); self.total=os.path.getsize(path)
         self.frames=[]; self.positions=[]; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
-        self.block_size=int(self.batch.get()); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
+        self.block_size=int(self.batch.get()); self.cp_init(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
         self.status.set('Log otwarty. Analiza na zadanie.'); self.resume_view=rec.get('view') if resume else None
         self.request('byte',resume) if resume else self.request('index',1)
+    def style_colors(self,style):
+        fg,bg,*_=style; background,foreground,palette=THEMES.get(self.theme.get(),THEMES['Dark'])
+        fg=palette.get(fg,color(fg,foreground)); bg=palette.get(bg,color(bg,background))
+        if style[5]:fg,bg=bg,fg
+        if self.contrast.get():fg=contrast_fg(fg,bg)
+        return fg,bg
+    def apply_theme(self):
+        bg,fg,_=THEMES.get(self.theme.get(),THEMES['Dark']); self.text.configure(background=bg,foreground=fg,insertbackground=fg)
+        for style,name in self.tags.items():
+            fg,bg=self.style_colors(style); self.text.tag_configure(name,foreground=fg,background=bg)
+    def cp_init(self):
+        self.cp_root=Path.home()/'.cache'/'putty-replay-v9'
+        key=json.dumps([self.path,self.signature,self.active_params,version('pyte')],sort_keys=True)
+        self.cp_dir=self.cp_root/hashlib.sha256(key.encode()).hexdigest()
+        self.cp_next=0; self.last_vim_frame=0; self.cp_error=None
+    def clear_checkpoints(self):
+        import shutil
+        if messagebox.askyesno('Checkpointy','Usun wszystkie zapisane punkty kontrolne?'):
+            shutil.rmtree(Path.home()/'.cache'/'putty-replay-v9',ignore_errors=True)
+            self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
+    def maybe_checkpoint(self):
+        pct=int(self.checkpoints.get())
+        if not pct or self.scanned<self.cp_next or self.scanned==0:return
+        interval=max(1,self.total*pct//100)
+        if self.scanned<interval or self.filter.state!='text' or self.decoder.getstate()[0]:return
+        self.cp_next=(self.scanned//interval+1)*interval
+        try:
+            state=freeze_state(self.screen.__dict__)
+            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8),protocol=4),3)
+            self.cp_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+            path=self.cp_dir/(str(self.scanned)+'.cp'); tmp=path.with_suffix('.tmp'); tmp.write_bytes(data); os.replace(tmp,path)
+            # Hard limit for persistent checkpoint data, per log/settings combination.
+            files=sorted(self.cp_dir.glob('*.cp'),key=lambda p:p.stat().st_mtime)
+            size=sum(p.stat().st_size for p in files)
+            while size>16*1024*1024 and files:
+                p=files.pop(0); size-=p.stat().st_size; p.unlink()
+        except Exception as e:self.cp_error=str(e); self.status.set('Checkpoint: '+str(e))
+    def seek_checkpoint(self,target):
+        pct=int(self.checkpoints.get()); choices=[]
+        if pct:
+            choices=sorted(((int(p.stem),p) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit() and int(p.stem)<=target),reverse=True)
+        start=0; restored=None
+        for offset,path in choices:
+            if target>=self.scanned and offset<=self.scanned:break
+            try:
+                state,decoder,utf8=CheckpointReader(io.BytesIO(zlib.decompress(path.read_bytes()))).load()
+                restored=(thaw_state(state,self.screen.columns,self.screen.lines),decoder,utf8); start=offset; break
+            except Exception:continue
+        if restored is None and target>=self.positions[0]:return
+        c,r=int(self.active_params['cols']),int(self.active_params['rows']); self.screen=Terminal(c,r); self.filter=Filter(); self.decoder=codecs.getincrementaldecoder(self.active_params['enc'])(errors='replace')
+        if restored:
+            self.screen.__dict__.update(restored[0]); self.decoder.setstate(restored[1])
+        self.stream=pyte.Stream(self.screen); self.stream.use_utf8=restored[2] if restored else not self.active_params['graphics']
+        self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=start+1; self.last_vim_frame=start
+        self.cache.close(); self.cache=tempfile.TemporaryFile(); self.frames=[]; self.positions=[]; self.prev=None; self.index=0
+        self.lines_cache=[row_data(self.screen.buffer[y],c) for y in range(r)]; self.first_render=True; self.append_frame(start,self.lines_cache)
+
     def token_stream(self):
         # Decode incrementally and let pyte maintain its own parser state.
-        offset=0
+        offset=self.source.tell()
         while True:
             block=self.source.read(self.block_size)
             if not block: break
@@ -263,6 +374,11 @@ class App:
         try: pos,token=next(self.tokens)
         except StopIteration: self.eof=True; self.scanned=self.total; return False
         self.scanned=pos; self.stream.feed(token)
+        self.maybe_checkpoint()
+        if self.active_params.get('vim') and self.screen.main_state is not None and getattr(self.screen.cursor,'hidden',False) and pos<self.total:
+            # Keep dirty rows until a visible cursor or a bounded fallback.
+            if pos-getattr(self,'last_vim_frame',0)<65536:return True
+        self.last_vim_frame=pos
         if self.screen.dirty or self.first_render:
             if len(self.lines_cache)!=self.screen.lines or self.first_render:
                 self.lines_cache=[[] for _ in range(self.screen.lines)]
@@ -287,8 +403,7 @@ class App:
         style=tuple(style)
         if style not in self.tags:
             fg,bg,bold,italic,underline,reverse,strike=style
-            fg=color(fg,'#e5e7eb'); bg=color(bg,'#111827')
-            if reverse: fg,bg=bg,fg
+            fg,bg=self.style_colors(style)
             key=(bold,italic,underline,strike)
             if key not in self.fonts:
                 font=tkfont.Font(font=self.text['font']); font.configure(weight='bold' if bold else 'normal',slant='italic' if italic else 'roman',underline=underline,overstrike=strike); self.fonts[key]=font
@@ -297,7 +412,7 @@ class App:
     def show(self,i):
         if not self.frames:return
         self.index=max(0,min(i,len(self.frames)-1)); self.updating=True; self.slider.set(self.positions[self.index]); self.updating=False
-        self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,}'+(' (koniec)' if self.eof else ' (cache)')+f' | {self.positions[self.index]/max(1,self.total):.1%} logu')
+        self.pos.configure(text=f'Klatka fragmentu {self.index+1:,} / {len(self.frames):,}'+(' (koniec)' if self.eof else ' (cache)')+f' | {self.positions[self.index]/max(1,self.total):.1%} logu')
         x=self.text.xview()[0]; yview=self.text.yview()[0]
         if self.reset_view: x=yview=0; self.reset_view=False
         self.text.configure(state='normal'); self.text.delete('1.0','end'); 
@@ -322,6 +437,8 @@ class App:
         self.playing=False; target=int(self.slider.get()); self.request('byte',target)
     def request(self,kind,target):
         if self.busy or not self.frames:return
+        if kind=='byte':
+            if target<self.positions[0] or target>self.scanned: self.seek_checkpoint(target)
         self.busy=True; self.cancel.clear(); self.job=(kind,target); self.search_cursor=self.index; self.inside=False
         if kind=='search': self.inside=target[0] in self.frame(self.index).casefold()
         self.root.after(1,self.work)
@@ -350,7 +467,7 @@ class App:
                 else:self.show(self.index)
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
-                self.status.set(('Przerwano. ' if self.cancel.is_set() else 'Nie znaleziono. ' if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.')
+                self.status.set(('Przerwano. ' if self.cancel.is_set() else ('Nie znaleziono w aktualnym fragmencie; wczesniejszy fragment dostepny suwakiem. ' if self.positions[0]>0 else 'Nie znaleziono. ') if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
                 if self.playing:
                     if self.eof and self.index>=len(self.frames)-1:self.playing=False
                     else:self.root.after(1,self.tick)
@@ -359,7 +476,10 @@ class App:
         except Exception as e:
             self.busy=False; self.playing=False; messagebox.showerror('Blad',str(e))
     def jump(self,n):
-        if not self.busy and self.frames:self.playing=False; self.request('index',max(0,self.index+n))
+        if not self.busy and self.frames:
+            self.playing=False
+            if self.index+n<0 and self.positions[0]>0: self.request('byte',max(0,self.positions[0]-max(1,-n)*self.block_size))
+            else:self.request('index',max(0,self.index+n))
     def toggle(self):
         if not self.frames:return
         self.playing=not self.playing
@@ -376,12 +496,13 @@ class App:
     def search(self,direction):
         term=self.query.get().casefold()
         if self.busy or not self.frames or not term:return
-        self.playing=False; self.request('search',(term,direction))
+        self.playing=False
+        self.request('search',(term,direction))
     def copy(self):
         if self.frames:self.root.clipboard_clear(); self.root.clipboard_append(self.frame(self.index)); self.status.set('Skopiowano ekran.')
     def save(self):
         if not self.frames:return
-        path=filedialog.asksaveasfilename(defaultextension='.txt',filetypes=[('Tekst','*.txt')]);
+        path=filedialog.asksaveasfilename(initialdir=os.getcwd(),defaultextension='.txt',filetypes=[('Tekst','*.txt')]);
         if path:
             try:
                 with open(path,'w',encoding='utf-8') as f:f.write(self.frame(self.index)+'\n')
