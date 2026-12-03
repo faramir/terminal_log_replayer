@@ -64,7 +64,7 @@ def merge_settings(disk, local, active):
     records = dict(disk.get('files', {}))
     if active and active in local.get('files', {}): records[active] = local['files'][active]
     result['files'] = records
-    recent = ([active] if active else []) + disk.get('recent', []) + local.get('recent', [])
+    recent = ([active] if active else []) + disk.get('recent', [])
     result['recent'] = list(dict.fromkeys(recent))[:15]
     return result
 
@@ -194,7 +194,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v15'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v16'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -259,10 +259,11 @@ class App:
         em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
         em.add_command(label='Przeladuj z nowymi ustawieniami',command=self.reload,accelerator='Ctrl+R')
         em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
+        em.add_command(label='Zarzadzaj cache...',command=self.manage_cache)
+        fm.add_command(label='Wyczysc historie plikow',command=lambda:self.clear_history(False))
+        fm.add_command(label='Usun brakujace pliki z historii',command=lambda:self.clear_history(True))
         root.bind('<Control-f>',lambda e:self.find_dialog()); root.bind('<F3>',lambda e:self.search(1)); root.bind('<Shift-F3>',lambda e:self.search(-1)); root.bind('<Control-s>',lambda e:self.save()); root.bind('<Control-plus>',lambda e:self.zoom(1)); root.bind('<Control-equal>',lambda e:self.zoom(1)); root.bind('<Control-minus>',lambda e:self.zoom(-1))
         root.bind('<Control-r>',lambda e:self.reload()); root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
-        fm.add_command(label='Otworz w nowym oknie...',command=self.new_window,accelerator='Ctrl+N')
-        root.bind('<Control-n>',lambda e:self.new_window())
         for key,delta in [('Left',-1),('Up',-1),('Right',1),('Down',1),('Prior',-100),('Next',100)]:
             root.bind('<'+key+'>',lambda e,n=delta:self.key_jump(e,n)); self.text.bind('<'+key+'>',lambda e,n=delta:self.key_jump(e,n))
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
@@ -452,7 +453,8 @@ class App:
                 os.replace(tmp,self.settings_path)
                 for k,v in merged['files'].items():
                     if k!=self.path: self.settings['files'][k]=v
-                self.settings['recent']=merged['recent']
+                if self.settings['recent']!=merged['recent']:
+                    self.settings['recent']=merged['recent']; self.refresh_recent()
         except OSError as e: self.status.set('Nie zapisano ustawien: '+str(e))
     def autosave(self):
         self.remember(); self.root.after(10000,self.autosave)
@@ -510,12 +512,6 @@ class App:
             parent=os.path.dirname(path)
             if os.path.isdir(parent):return parent
         return os.getcwd()
-    def new_window(self):
-        path=self.choose_log()
-        if path:
-            self.remember()
-            try: subprocess.Popen([sys.executable,str(Path(__file__).resolve()),path],cwd=self.initial_directory())
-            except OSError as e:messagebox.showerror('Nowe okno',str(e),parent=self.root)
     def choose_log(self):
         win=tk.Toplevel(self.root); win.title('Otworz log'); win.geometry('800x500'); win.transient(self.root); win.grab_set()
         folder=tk.StringVar(value=self.initial_directory()); filename=tk.StringVar(); all_files=tk.BooleanVar(value=True); result=[]; entries={}
@@ -560,7 +556,7 @@ class App:
         rec=self.settings['files'].get(path,{})
         if rec.get('signature')!=signature: rec={}; self.settings['files'][path]=rec
         resume=rec.get('offset',0)
-        if resume and not reload and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?'):resume=0
+        if resume and not reload and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?',parent=self.root):resume=0
         for key,value in rec.get('params',{}).items():
             if key != 'vim' and not getattr(self,'pending_terminal_settings',False):getattr(self,key).set(value)
         try:
@@ -576,7 +572,7 @@ class App:
         self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v15')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v16')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.total=os.path.getsize(path)
@@ -610,6 +606,68 @@ class App:
             self.preload_paused=False
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
             if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
+    def clear_history(self,missing_only):
+        if not messagebox.askyesno('Historia','Usunac brakujace pliki z historii?' if missing_only else 'Wyczyscic liste ostatnich plikow?',parent=self.root):return
+        try:
+            with data_lock(self.settings_path+'.lock'):
+                try: disk=json.loads(Path(self.settings_path).read_text(encoding='utf-8'))
+                except FileNotFoundError: disk=self.settings.copy()
+                disk['recent']=[p for p in disk.get('recent',[]) if os.path.isfile(p)] if missing_only else []
+                tmp=Path(self.settings_path+'.tmp'); tmp.write_text(json.dumps(disk,ensure_ascii=False,indent=2),encoding='utf-8'); os.replace(tmp,self.settings_path)
+                self.settings['recent']=disk['recent']; self.refresh_recent()
+        except (OSError,ValueError) as e:messagebox.showerror('Historia',str(e),parent=self.root)
+
+    def manage_cache(self):
+        if self.busy:
+            messagebox.showinfo('Cache','Najpierw zatrzymaj analize.',parent=self.root); return
+        self.stop()
+        win=tk.Toplevel(self.root); win.title('Zarzadzanie checkpointami'); win.geometry('920x410'); win.transient(self.root)
+        ttk.Label(win,text='Usuwanie dotyczy tylko checkpointow. Zamknij inne instancje przed czyszczeniem.').pack(anchor='w',padx=8,pady=8)
+        panel=ttk.Frame(win); panel.pack(fill='both',expand=True,padx=8)
+        tree=ttk.Treeview(panel,columns=('name','size','date','count'),show='headings',selectmode='extended')
+        for k,title,width in [('name','Log / identyfikator cache',460),('size','Rozmiar',100),('date','Modyfikacja',150),('count','Punkty',70)]:
+            tree.heading(k,text=title); tree.column(k,width=width,stretch=k=='name')
+        sy=ttk.Scrollbar(panel,orient='vertical',command=tree.yview); sy.pack(side='right',fill='y'); tree.configure(yscrollcommand=sy.set); tree.pack(fill='both',expand=True)
+        summary=ttk.Label(win); summary.pack(anchor='w',padx=8,pady=4)
+        entries={}
+        def refresh():
+            tree.delete(*tree.get_children()); entries.clear(); total=0
+            # Recover labels for older caches when saved settings match.
+            known={}
+            for path,rec in self.settings.get('files',{}).items():
+                if isinstance(rec,dict) and 'signature' in rec and 'params' in rec:
+                    key=json.dumps([path,rec['signature'],rec['params'],version('pyte'),'v11'],sort_keys=True)
+                    known[hashlib.sha256(key.encode()).hexdigest()]=path
+            for folder in sorted(CACHE_DIR.glob('*')):
+                if not folder.is_dir() or folder.is_symlink() or not re.fullmatch('[0-9a-f]{64}',folder.name):continue
+                try:
+                    files=[p for p in folder.glob('*.cp') if p.is_file()]; stats=[p.stat() for p in files]
+                    size=sum(x.st_size for x in stats); stamp=max((x.st_mtime for x in stats),default=folder.stat().st_mtime)
+                    name=known.get(folder.name,'Nieznany: '+folder.name[:20])
+                    try:name=json.loads((folder/'owner.json').read_text(encoding='utf-8')).get('path',name)
+                    except (OSError,ValueError):pass
+                    if folder==getattr(self,'cp_dir',None):name='[Aktywny] '+name
+                    total+=size; entries[folder.name]=folder
+                    tree.insert('', 'end',iid=folder.name,values=(name,human_size(size),time.strftime('%Y-%m-%d %H:%M',time.localtime(stamp)),len(files)))
+                except OSError:continue
+            summary.configure(text=f'Lacznie checkpointy: {human_size(total)} | katalogi: {len(entries)}')
+        def remove(all_items=False):
+            ids=list(entries) if all_items else tree.selection()
+            if not ids:return
+            if not messagebox.askyesno('Cache',f'Usunac {len(ids)} zestawow checkpointow? Logi i zakladki pozostana.',parent=win):return
+            failures=[]
+            for key in ids:
+                try:shutil.rmtree(entries[key])
+                except OSError as e:failures.append(str(e))
+            self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers(); refresh()
+            if failures:messagebox.showerror('Cache','\n'.join(failures),parent=win)
+        buttons=ttk.Frame(win); buttons.pack(fill='x',padx=8,pady=8)
+        ttk.Button(buttons,text='Usun zaznaczone',command=remove).pack(side='left')
+        ttk.Button(buttons,text='Usun wszystkie',command=lambda:remove(True)).pack(side='left',padx=4)
+        ttk.Button(buttons,text='Odswiez',command=refresh).pack(side='left')
+        ttk.Button(buttons,text='Zamknij',command=win.destroy).pack(side='right')
+        refresh(); win.grab_set()
+
     def maybe_checkpoint(self):
         pct=int(self.checkpoints.get())
         if not pct or self.scanned<self.cp_next or self.scanned==0:return
@@ -620,6 +678,7 @@ class App:
             state=freeze_state(self.screen.__dict__)
             data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8),protocol=4),3)
             self.cp_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+            meta=self.cp_dir/'owner.json'; mt=meta.with_suffix(f'.{os.getpid()}.tmp'); mt.write_text(json.dumps({'path':self.path,'params':self.active_params},ensure_ascii=False),encoding='utf-8'); os.replace(mt,meta)
             path=self.cp_dir/(str(self.scanned)+'.cp'); tmp=path.with_suffix(f'.{os.getpid()}.tmp'); tmp.write_bytes(data); os.replace(tmp,path)
             # Hard limit for persistent checkpoint data, per log/settings combination.
             files=sorted(self.cp_dir.glob('*.cp'),key=lambda p:p.stat().st_mtime)
@@ -811,5 +870,7 @@ class App:
 
 if __name__=='__main__':
     root=tk.Tk(); app=App(root)
-    if len(sys.argv)>1: root.after(0,lambda:app.open(sys.argv[1]))
+    if len(sys.argv)>1:
+        root.wait_visibility()
+        root.after_idle(lambda:app.open(sys.argv[1]))
     root.mainloop()
