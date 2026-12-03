@@ -1,8 +1,12 @@
 import codecs
+import shutil
 import hashlib
 import pickle
 import io
 from pathlib import Path
+APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = APP_DIR / "replay-data"
+CACHE_DIR = DATA_DIR / "checkpoints"
 from importlib.metadata import version
 import json
 import copy
@@ -155,8 +159,12 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v10'); root.geometry('1100x750')
-        self.settings_path=os.path.join(os.path.expanduser('~'),'.putty-replay.json'); self.path=None
+        self.root = root; root.title('PuTTY / Vim - Color Replay v11'); root.geometry('1100x750')
+        DATA_DIR.mkdir(exist_ok=True, mode=0o700)
+        self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
+        legacy=Path.home()/'.putty-replay.json'
+        if not Path(self.settings_path).exists() and legacy.is_file():
+            shutil.copyfile(legacy,self.settings_path)
         try:
             with open(self.settings_path,encoding='utf-8') as f: self.settings=json.load(f)
         except (OSError,ValueError): self.settings={}
@@ -164,13 +172,13 @@ class App:
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         style=ttk.Style(root)
         style.theme_use('clam')
-        style.configure('.', font=('DejaVu Sans',10), background='#eef1f5', foreground='#243247')
+        style.configure('.', font=('DejaVu Sans',10), background='#e5e5e5', foreground='#292929')
         style.configure('TButton', padding=(10,5), relief='flat')
         style.map('TButton', background=[('active','#d5e0ed'),('pressed','#c2d1e2')])
-        style.configure('Accent.TButton', background='#315e9e', foreground='white')
+        style.configure('Accent.TButton', background='#505c68', foreground='white')
         style.map('Accent.TButton', background=[('active','#244b83'),('pressed','#1c3c6b')])
-        style.configure('TScale', background='#eef1f5', troughcolor='#c4d0df')
-        root.configure(background='#eef1f5')
+        style.configure('TScale', background='#e5e5e5', troughcolor='#bcbcbc')
+        root.configure(background='#e5e5e5')
         root.option_add('*Menu.font', ('DejaVu Sans',10))
         self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
         self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
@@ -182,9 +190,10 @@ class App:
         ttk.Button(controls,text='Stop',command=self.stop,width=5).pack(side='left',padx=5)
         self.pos=ttk.Label(root,text='Klatka fragmentu: 0 / 0',padding=(12,2)); self.pos.pack(fill='x')
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
-        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
+        self.marker_bar=tk.Canvas(root,height=22,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.tip=None
+        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); ttk.Label(root,textvariable=self.status,padding=8).pack(fill='x'); root.after(80,self.poll)
-        self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False)
+        self.cache_label=tk.StringVar(value='Cache: 0 B'); ttk.Label(root,textvariable=self.cache_label,padding=(8,0)).pack(fill='x'); self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False)
         self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
         fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
@@ -196,6 +205,7 @@ class App:
         bm.add_command(label='Zarzadzaj zakladkami...',command=self.bookmarks)
         fm.insert_command(2,label='Zapisz ekran...',command=self.save,accelerator='Ctrl+S')
         fm.insert_command(3,label='Kopiuj ekran',command=self.copy)
+        fm.insert_command(4,label='Kopiuj zaznaczenie',command=self.copy_selection,accelerator='Ctrl+C')
         sm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Szukaj',menu=sm)
         sm.add_command(label='Szukaj tekstu...',command=self.find_dialog,accelerator='Ctrl+F')
         sm.add_command(label='Nastepne wystapienie',command=lambda:self.search(1),accelerator='F3')
@@ -217,6 +227,55 @@ class App:
         root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
         root.after(10000,self.autosave)
+    def selection_start(self,event):
+        self.playing=False
+        if self.busy:
+            self.cancel.set()
+    def select_screen(self,event=None):
+        self.playing=False
+        self.text.tag_add('sel','1.0','end-1c')
+        return 'break'
+    def copy_selection(self,event=None):
+        ranges=self.text.tag_ranges('sel')
+        if ranges:
+            value=self.text.get(ranges[0],ranges[1])
+            self.root.clipboard_clear(); self.root.clipboard_append(value)
+            self.status.set('Skopiowano zaznaczenie.')
+        return 'break'
+    def draw_markers(self):
+        if not hasattr(self,'marker_bar'):return
+        c=self.marker_bar; c.delete('all'); w=max(1,c.winfo_width()); self.marker_items=[]
+        if not self.path or not self.total:return
+        left=8; span=max(1,w-16)
+        if self.frames:
+            a=left+span*self.positions[0]/self.total; b=left+span*min(self.scanned,self.total)/self.total
+            c.create_rectangle(left,8,w-8,14,fill='#c5c5c5',outline=''); c.create_rectangle(a,8,b,14,fill='#839d85',outline='')
+        for b in self.settings['files'].get(self.path,{}).get('bookmarks',[]):
+            x=left+span*min(1,max(0,b['offset']/self.total)); c.create_polygon(x-5,1,x+5,1,x+5,8,x,16,x-5,8,fill='#a66b18',outline='#70450e'); self.marker_items.append((x,b))
+    def nearest_marker(self,event):
+        items=getattr(self,'marker_items',[])
+        return min(items,key=lambda item:abs(item[0]-event.x))[1] if items and min(abs(x-event.x) for x,b in items)<=7 else None
+    def hide_tip(self):
+        if self.tip is not None:self.tip.destroy(); self.tip=None
+    def marker_hover(self,event):
+        b=self.nearest_marker(event)
+        if b is None:self.hide_tip(); return
+        if self.tip is not None and getattr(self,'tip_bookmark',None)==b:return
+        self.hide_tip(); self.tip_bookmark=b; self.tip=tk.Toplevel(self.root); self.tip.wm_overrideredirect(True); self.tip.geometry(f'+{event.x_root+12}+{event.y_root+18}')
+        tk.Label(self.tip,text=f"{b['name']}  |  {b['offset']/max(1,self.total):.2%}  |  {b['offset']:,} B",background='#ffffdc',foreground='#222222',relief='solid',borderwidth=1,padx=6,pady=4).pack()
+    def marker_click(self,event):
+        if self.busy:return
+        b=self.nearest_marker(event)
+        if b:
+            self.hide_tip(); self.playing=False; self.request('byte',b['offset'])
+    def update_cache_label(self):
+        try:
+            now=time.monotonic()
+            if now-getattr(self,'last_cache_measure',-100)>3:
+                self.disk_cache_bytes=sum(p.stat().st_size for p in CACHE_DIR.rglob('*.cp')) if CACHE_DIR.exists() else 0; self.last_cache_measure=now
+            temporary=self.frames[-1][1]+self.frames[-1][2] if self.frames else 0
+            self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
+        except OSError:pass
     def stop(self):
         self.playing=False; self.cancel.set()
     def find_dialog(self):
@@ -272,7 +331,10 @@ class App:
     def autosave(self):
         self.remember(); self.root.after(10000,self.autosave)
     def close(self):
-        self.remember(); self.root.destroy()
+        self.remember(); self.hide_tip();
+        if self.source:self.source.close()
+        if self.cache:self.cache.close()
+        self.root.destroy()
     def refresh_recent(self):
         self.recent_menu.delete(0,'end')
         for path in self.settings['recent']:
@@ -283,7 +345,7 @@ class App:
         name=simpledialog.askstring('Zakladka','Nazwa:',parent=self.root)
         if not name or not name.strip():return
         self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.positions[self.index]})
-        self.remember()
+        self.remember(); self.draw_markers()
     def bookmarks(self):
         if not self.path or self.busy:return
         self.playing=False
@@ -301,10 +363,10 @@ class App:
             i=selected()
             if i is not None:
                 name=simpledialog.askstring('Zakladka','Nowa nazwa:',initialvalue=items[i]['name'],parent=win)
-                if name and name.strip():items[i]['name']=name.strip(); refresh(); self.remember()
+                if name and name.strip():items[i]['name']=name.strip(); refresh(); self.remember(); self.draw_markers()
         def delete():
             i=selected()
-            if i is not None:items.pop(i); refresh(); self.remember()
+            if i is not None:items.pop(i); refresh(); self.remember(); self.draw_markers()
         bar=ttk.Frame(win); bar.pack(fill='x')
         for label,fn in [('Przejdz',go),('Zmien nazwe',rename),('Usun',delete)]:ttk.Button(bar,text=label,command=fn).pack(side='left')
         lb.bind('<Double-1>',lambda e:go()); refresh()
@@ -343,7 +405,7 @@ class App:
         if self.cache: self.cache.close()
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
-        self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(); self.total=os.path.getsize(path)
+        self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.total=os.path.getsize(path)
         self.frames=[]; self.positions=[]; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
         self.block_size=int(self.batch.get()); self.cp_init(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
@@ -356,24 +418,24 @@ class App:
         if self.contrast.get():fg=contrast_fg(fg,bg)
         return fg,bg
     def apply_theme(self):
-        bg,fg,_=THEMES.get(self.theme.get(),THEMES['Dark']); self.text.configure(background=bg,foreground=fg,insertbackground=fg)
+        bg,fg,_=THEMES.get(self.theme.get(),THEMES['Dark']); self.text.configure(background='#c8c8c8',foreground=fg,insertbackground=fg); self.text.tag_configure('terminal_edge',background=bg,foreground=fg)
         for style,name in self.tags.items():
             fg,bg=self.style_colors(style); self.text.tag_configure(name,foreground=fg,background=bg)
     def cp_init(self):
-        self.cp_root=Path.home()/'.cache'/'putty-replay-v9'
-        key=json.dumps([self.path,self.signature,self.active_params,version('pyte')],sort_keys=True)
+        self.cp_root=CACHE_DIR
+        key=json.dumps([self.path,self.signature,self.active_params,version('pyte'),'v11'],sort_keys=True)
         self.cp_dir=self.cp_root/hashlib.sha256(key.encode()).hexdigest()
         self.cp_next=0; self.last_vim_frame=0; self.cp_error=None
     def clear_checkpoints(self):
         import shutil
         if messagebox.askyesno('Checkpointy','Usun wszystkie zapisane punkty kontrolne?'):
-            shutil.rmtree(Path.home()/'.cache'/'putty-replay-v9',ignore_errors=True)
+            shutil.rmtree(CACHE_DIR,ignore_errors=True); self.last_cache_measure=-100; self.update_cache_label()
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
     def maybe_checkpoint(self):
         pct=int(self.checkpoints.get())
         if not pct or self.scanned<self.cp_next or self.scanned==0:return
         interval=max(1,self.total*pct//100)
-        if self.scanned<interval or self.filter.state!='text' or self.decoder.getstate()[0]:return
+        if self.scanned<interval or self.filter.state!='text' or self.decoder.getstate()[0] or self.scanned % self.block_size:return
         self.cp_next=(self.scanned//interval+1)*interval
         try:
             state=freeze_state(self.screen.__dict__)
@@ -402,8 +464,8 @@ class App:
         if restored:
             self.screen.__dict__.update(restored[0]); self.decoder.setstate(restored[1])
         self.stream=pyte.Stream(self.screen); self.stream.use_utf8=restored[2] if restored else not self.active_params['graphics']
-        self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=start+1; self.last_vim_frame=start
-        self.cache.close(); self.cache=tempfile.TemporaryFile(); self.frames=[]; self.positions=[]; self.prev=None; self.index=0
+        self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=(start//max(1,self.total*max(1,pct)//100)+1)*max(1,self.total*max(1,pct)//100); self.last_vim_frame=start
+        self.cache.close(); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.frames=[]; self.positions=[]; self.prev=None; self.index=0
         self.lines_cache=[row_data(self.screen.buffer[y],c) for y in range(r)]; self.first_render=True; self.append_frame(start,self.lines_cache)
 
     def token_stream(self):
@@ -443,7 +505,7 @@ class App:
             self.screen.dirty.clear(); self.first_render=False
         return True
     def poll(self):
-        self.root.after(80,self.poll)
+        self.update_cache_label(); self.root.after(1000,self.poll)
     def styled_frame(self,i):
         _,off,size=self.frames[i]; self.cache.seek(off); return json.loads(zlib.decompress(self.cache.read(size)))
     def frame(self,i):
@@ -461,7 +523,7 @@ class App:
     def show(self,i):
         if not self.frames:return
         self.index=max(0,min(i,len(self.frames)-1)); self.updating=True; self.slider.set(self.positions[self.index]); self.updating=False
-        self.pos.configure(text=f'Klatka fragmentu {self.index+1:,} / {len(self.frames):,}'+(' (koniec)' if self.eof else ' (cache)')+f' | {self.positions[self.index]/max(1,self.total):.1%} logu')
+        self.pos.configure(text=f'Klatka lokalna {self.index+1:,} / {len(self.frames):,} | fragment od {self.positions[0]/max(1,self.total):.1%} | pozycja {self.positions[self.index]/max(1,self.total):.2%} ({self.positions[self.index]:,} B)'); self.draw_markers()
         x=self.text.xview()[0]; yview=self.text.yview()[0]
         if self.reset_view: x=yview=0; self.reset_view=False
         self.text.configure(state='normal'); self.text.delete('1.0','end'); 
@@ -470,7 +532,7 @@ class App:
             args=[]
             for text,style in row: args.extend((text,(self.tag(style),)))
             if args:self.text.insert('end',*args)
-        self.text.tag_raise('hit'); term=self.query.get()
+        self.text.tag_raise('hit'); self.text.tag_raise('sel'); term=self.query.get()
         if term:
             pos='1.0'
             while True:
@@ -499,6 +561,14 @@ class App:
                 if kind=='index':
                     if target<len(self.frames) or self.eof: result=min(target,len(self.frames)-1); done=True; break
                     self.advance()
+                elif kind=='back':
+                    boundary,remaining=target
+                    if self.scanned>=boundary or self.eof:
+                        j=bisect.bisect_left(self.positions,boundary)-remaining
+                        if j<0 and self.positions[0]>0:
+                            self.seek_checkpoint(self.positions[0]-1); continue
+                        result=max(0,j); done=True; break
+                    self.advance()
                 elif kind=='byte':
                     if target<=self.scanned or self.eof: result=max(0,bisect.bisect_right(self.positions,target)-1); done=True; break
                     self.advance()
@@ -513,7 +583,7 @@ class App:
             if done:
                 self.busy=False
                 if result is not None:self.show(result)
-                else:self.show(self.index)
+                elif not self.cancel.is_set():self.show(self.index)
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
                 self.status.set(('Przerwano. ' if self.cancel.is_set() else ('Nie znaleziono w aktualnym fragmencie; wczesniejszy fragment dostepny suwakiem. ' if self.positions[0]>0 else 'Nie znaleziono. ') if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
@@ -527,7 +597,8 @@ class App:
     def jump(self,n):
         if not self.busy and self.frames:
             self.playing=False
-            if self.index+n<0 and self.positions[0]>0: self.request('byte',max(0,self.positions[0]-max(1,-n)*self.block_size))
+            if self.index+n<0 and self.positions[0]>0:
+                boundary=self.positions[0]; remaining=-(self.index+n); self.seek_checkpoint(max(0,boundary-1)); self.request('back', (boundary,remaining))
             else:self.request('index',max(0,self.index+n))
     def toggle(self):
         if not self.frames:return
