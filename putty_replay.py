@@ -603,7 +603,7 @@ class App:
         self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v18')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v19')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.total=os.path.getsize(path)
@@ -624,16 +624,18 @@ class App:
             fg,bg=self.style_colors(style); self.text.tag_configure(name,foreground=fg,background=bg)
     def cp_init(self):
         self.cp_root=CACHE_DIR
-        key=json.dumps([self.path,self.signature,self.active_params,version('pyte'),'v11'],sort_keys=True)
+        self.cp_pct=int(self.checkpoints.get())
+        self.cp_step=max(self.block_size, ((self.total*self.cp_pct+100*self.block_size-1)//(100*self.block_size))*self.block_size)
+        key=json.dumps([self.path,self.signature,self.active_params,version('pyte'),'v19-grid',self.cp_pct],sort_keys=True)
         self.cp_dir=self.cp_root/hashlib.sha256(key.encode()).hexdigest()
-        self.cp_next=0; self.last_vim_frame=0; self.cp_error=None; self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit())
+        self.cp_next=1; self.last_vim_frame=0; self.cp_error=None; self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit())
     def clear_checkpoints(self):
         if not self.path:return
         if self.busy:
             messagebox.showinfo('Checkpointy','Najpierw zatrzymaj biezaca analize.'); return
         import shutil
         if messagebox.askyesno('Checkpointy','Usun punkty kontrolne aktualnego logu i ustawien?'):
-            shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=0; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
+            shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=1; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
             self.preload_paused=False
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
             if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
@@ -700,14 +702,18 @@ class App:
         refresh(); win.grab_set()
 
     def maybe_checkpoint(self):
-        pct=int(self.checkpoints.get())
-        if not pct or self.scanned<self.cp_next or self.scanned==0:return
-        interval=max(1,self.total*pct//100)
-        if self.scanned<interval or self.filter.state!='text' or self.decoder.getstate()[0] or self.scanned % self.block_size:return
-        self.cp_next=(self.scanned//interval+1)*interval
+        if not self.cp_pct or not self.scanned or self.scanned % self.block_size:return
+        slot, delta = divmod(self.scanned, self.cp_step)
+        # One checkpoint per fixed byte interval, in its first half only.
+        # Unsafe boundaries may be skipped, never pushed against the next slot.
+        if slot<self.cp_next or delta*2>=self.cp_step:return
+        if self.filter.state!='text' or self.decoder.getstate()[0]:return
+        if any(int(p.stem)//self.cp_step==slot for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()):
+            self.cp_next=slot+1; return
+        self.cp_next=slot+1
         try:
             state=freeze_state(self.screen.__dict__)
-            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8, None if self.frame_base is None else self.frame_base+len(self.frames)-1),protocol=4),3)
+            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8, self.frame_base+len(self.frames)-1),protocol=4),3)
             self.cp_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
             meta=self.cp_dir/'owner.json'; mt=meta.with_suffix(f'.{os.getpid()}.tmp'); mt.write_text(json.dumps({'path':self.path,'params':self.active_params},ensure_ascii=False),encoding='utf-8'); os.replace(mt,meta)
             path=self.cp_dir/(str(self.scanned)+'.cp'); tmp=path.with_suffix(f'.{os.getpid()}.tmp'); tmp.write_bytes(data); os.replace(tmp,path)
@@ -719,23 +725,24 @@ class App:
         except Exception as e:self.cp_error=str(e); self.status.set('Checkpoint: '+str(e))
         self.last_cache_measure=-100
     def seek_checkpoint(self,target):
-        pct=int(self.checkpoints.get()); choices=[]
-        if pct:
+        choices=[]
+        if self.cp_pct:
             choices=sorted(((int(p.stem),p) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit() and int(p.stem)<=target),reverse=True)
         start=0; restored=None
         for offset,path in choices:
             if target>=self.scanned and offset<=self.scanned:break
             try:
                 payload=CheckpointReader(io.BytesIO(zlib.decompress(path.read_bytes()))).load()
-                state,decoder,utf8=payload[:3]
-                restored=(thaw_state(state,self.screen.columns,self.screen.lines),decoder,utf8,payload[3] if len(payload)>3 else None); start=offset; break
+                if len(payload)!=4 or type(payload[3]) is not int or payload[3]<1:continue
+                state,decoder,utf8,number=payload
+                restored=(thaw_state(state,self.screen.columns,self.screen.lines),decoder,utf8,number); start=offset; break
             except Exception:continue
         if restored is None and target>=self.positions[0]:return
         c,r=int(self.active_params['cols']),int(self.active_params['rows']); self.screen=Terminal(c,r); self.filter=Filter(); self.decoder=codecs.getincrementaldecoder(self.active_params['enc'])(errors='replace')
         if restored:
             self.screen.__dict__.update(restored[0]); self.decoder.setstate(restored[1])
         self.stream=pyte.Stream(self.screen); self.stream.use_utf8=restored[2] if restored else not self.active_params['graphics']
-        self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=(start//max(1,self.total*max(1,pct)//100)+1)*max(1,self.total*max(1,pct)//100); self.last_vim_frame=start
+        self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=start//self.cp_step+1; self.last_vim_frame=start
         self.frame_base=restored[3] if restored else 1
         self.cache.close(); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.frames=[]; self.positions=[]; self.prev=None; self.index=0
         self.lines_cache=[row_data(self.screen.buffer[y],c) for y in range(r)]; self.first_render=True; self.append_frame(start,self.lines_cache)
@@ -793,11 +800,8 @@ class App:
             name='style'+str(len(self.tags)); self.text.tag_configure(name,foreground=fg,background=bg,font=self.fonts[key]); self.tags[style]=name
         return self.tags[style]
     def update_frame_counter(self):
-        base=getattr(self,'frame_base',None)
-        if base is None:
-            label=f'Klatka lokalna {self.index+1:,} / {len(self.frames):,}'
-        else:
-            label=f'Klatka {base+self.index:,} / {base+len(self.frames)-1:,}'
+        base=self.frame_base
+        label=f'Klatka {base+self.index:,} / {base+len(self.frames)-1:,}'
         self.pos.configure(text=label+f' | {self.positions[self.index]/max(1,self.total):.2%}')
     def show(self,i):
         if not self.frames:return
