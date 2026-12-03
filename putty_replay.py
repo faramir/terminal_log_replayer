@@ -11,7 +11,7 @@ import zlib
 import tempfile
 import bisect
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 try:
     import pyte
 except ImportError:
@@ -109,7 +109,12 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v7'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v8'); root.geometry('1100x750')
+        self.settings_path=os.path.join(os.path.expanduser('~'),'.putty-replay.json'); self.path=None
+        try:
+            with open(self.settings_path,encoding='utf-8') as f: self.settings=json.load(f)
+        except (OSError,ValueError): self.settings={}
+        self.settings.setdefault('files',{}); self.settings.setdefault('recent',[])
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         top = ttk.Frame(root, padding=8); top.pack(fill='x')
         ttk.Button(top, text='Otworz log', command=self.open).pack(side='left')
@@ -129,18 +134,97 @@ class App:
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=10,pady=5); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         search=ttk.Frame(root,padding=8); search.pack(fill='x'); self.query=tk.StringVar(); ttk.Label(search,text='Szukaj tekstu:').pack(side='left'); e=ttk.Entry(search,textvariable=self.query); e.pack(side='left',fill='x',expand=True,padx=5); e.bind('<Return>',lambda _:self.search(1)); ttk.Button(search,text='Wstecz',command=lambda:self.search(-1)).pack(side='left'); ttk.Button(search,text='Dalej',command=lambda:self.search(1)).pack(side='left'); ttk.Button(search,text='Przerwij',command=self.cancel.set).pack(side='right')
         viewbar=ttk.Frame(root,padding=(8,0)); viewbar.pack(fill='x'); self.geometry_label=tk.StringVar(value='237 x 64'); ttk.Label(viewbar,textvariable=self.geometry_label).pack(side='left'); ttk.Button(viewbar,text='A-',command=lambda:self.zoom(-1)).pack(side='left',padx=5); ttk.Button(viewbar,text='A+',command=lambda:self.zoom(1)).pack(side='left'); ttk.Button(viewbar,text='Lewy gorny rog',command=self.home_view).pack(side='left',padx=5)
-        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
+        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); ttk.Label(root,textvariable=self.status,padding=8).pack(fill='x'); root.after(80,self.poll)
+        self.restore_preferences()
+        self.menu=tk.Menu(root); root.config(menu=self.menu)
+        fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
+        fm.add_command(label='Otworz...',command=self.open,accelerator='Ctrl+O')
+        self.recent_menu=tk.Menu(fm,tearoff=False); fm.add_cascade(label='Ostatnie pliki',menu=self.recent_menu)
+        fm.add_command(label='Zamknij program',command=self.close)
+        bm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Zakladki',menu=bm)
+        bm.add_command(label='Dodaj zakladke...',command=self.add_bookmark,accelerator='Ctrl+B')
+        bm.add_command(label='Zarzadzaj zakladkami...',command=self.bookmarks)
+        root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
+        root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
+        root.after(10000,self.autosave)
+    def restore_preferences(self):
+        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry'):
+            if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
+        try:
+            self.root.geometry(self.settings.get('geometry','1100x750'))
+            self.zoom(int(self.settings.get('font_size',10))-self.font_size)
+            if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
+        except (ValueError,tk.TclError): pass
+    def remember(self):
+        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry')}
+        self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
+        if self.path and self.frames:
+            rec=self.settings['files'].setdefault(self.path,{})
+            rec.update(offset=self.positions[self.index], view=[self.text.xview()[0],self.text.yview()[0]], params=self.active_params, signature=self.signature)
+        try:
+            tmp=self.settings_path+'.tmp'
+            with open(tmp,'w',encoding='utf-8') as f: json.dump(self.settings,f,ensure_ascii=False,indent=2)
+            os.replace(tmp,self.settings_path)
+        except OSError as e: self.status.set('Nie zapisano ustawien: '+str(e))
+    def autosave(self):
+        self.remember(); self.root.after(10000,self.autosave)
+    def close(self):
+        self.remember(); self.root.destroy()
+    def refresh_recent(self):
+        self.recent_menu.delete(0,'end')
+        for path in self.settings['recent']:
+            self.recent_menu.add_command(label=path,command=lambda p=path:self.open(p))
+    def add_bookmark(self):
+        if not self.path or not self.frames or self.busy:return
+        self.playing=False
+        name=simpledialog.askstring('Zakladka','Nazwa:',parent=self.root)
+        if not name or not name.strip():return
+        self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.positions[self.index]})
+        self.remember()
+    def bookmarks(self):
+        if not self.path or self.busy:return
+        self.playing=False
+        items=self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[])
+        win=tk.Toplevel(self.root); win.title('Zakladki'); win.geometry('600x300'); win.transient(self.root); win.grab_set()
+        lb=tk.Listbox(win); lb.pack(fill='both',expand=True)
+        def refresh():
+            lb.delete(0,'end')
+            for b in items:lb.insert('end',f"{b['name']}  |  {b['offset']:,} B")
+        def selected():return lb.curselection()[0] if lb.curselection() else None
+        def go():
+            i=selected()
+            if i is not None:win.destroy(); self.request('byte',items[i]['offset'])
+        def rename():
+            i=selected()
+            if i is not None:
+                name=simpledialog.askstring('Zakladka','Nowa nazwa:',initialvalue=items[i]['name'],parent=win)
+                if name and name.strip():items[i]['name']=name.strip(); refresh(); self.remember()
+        def delete():
+            i=selected()
+            if i is not None:items.pop(i); refresh(); self.remember()
+        bar=ttk.Frame(win); bar.pack(fill='x')
+        for label,fn in [('Przejdz',go),('Zmien nazwe',rename),('Usun',delete)]:ttk.Button(bar,text=label,command=fn).pack(side='left')
+        lb.bind('<Double-1>',lambda e:go()); refresh()
     def home_view(self):
         self.text.xview_moveto(0); self.text.yview_moveto(0)
     def zoom(self, delta):
         self.font_size=max(6,min(30,self.font_size+delta))
         self.base_font.configure(size=self.font_size)
         for font in self.fonts.values(): font.configure(size=self.font_size)
-    def open(self):
+    def open(self,path=None):
         if self.busy:return
-        path=filedialog.askopenfilename(filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')]);
+        if path is None: path=filedialog.askopenfilename(initialdir=os.path.dirname(self.path or (self.settings['recent'][0] if self.settings['recent'] else os.path.expanduser('~')+'/x')),filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')])
         if not path:return
+        path=os.path.abspath(path); self.remember()
+        try:
+            st=os.stat(path); signature=[st.st_size,st.st_mtime_ns]
+        except OSError as e:messagebox.showerror('Plik',str(e));return
+        rec=self.settings['files'].get(path,{})
+        if rec.get('signature')!=signature: rec={}; self.settings['files'][path]=rec
+        resume=rec.get('offset',0)
+        if resume and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?'):resume=0
+        for key,value in rec.get('params',{}).items():getattr(self,key).set(value)
         try:
             c,r=int(self.cols.get()),int(self.rows.get()); enc=self.enc.get(); codecs.lookup(enc)
             if self.auto_geometry.get():
@@ -154,11 +238,14 @@ class App:
         self.playing=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
+        self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry')}
+        self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(); self.total=os.path.getsize(path)
         self.frames=[]; self.positions=[]; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
         self.block_size=int(self.batch.get()); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
-        self.status.set('Log otwarty. Analiza na zadanie.'); self.request('index',1)
+        self.status.set('Log otwarty. Analiza na zadanie.'); self.resume_view=rec.get('view') if resume else None
+        self.request('byte',resume) if resume else self.request('index',1)
     def token_stream(self):
         # Decode incrementally and let pyte maintain its own parser state.
         offset=0
@@ -261,6 +348,8 @@ class App:
                 self.busy=False
                 if result is not None:self.show(result)
                 else:self.show(self.index)
+                if self.resume_view:
+                    self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
                 self.status.set(('Przerwano. ' if self.cancel.is_set() else 'Nie znaleziono. ' if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.')
                 if self.playing:
                     if self.eof and self.index>=len(self.frames)-1:self.playing=False
