@@ -194,7 +194,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v17'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v20'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -231,7 +231,7 @@ class App:
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); root.after(80,self.poll)
-        self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
+        self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.workers=tk.StringVar(value='2'); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
         self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
         fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
@@ -293,7 +293,8 @@ class App:
     def preload_tick(self):
         # Single owner of emulator/cache/Tk state; bounded cooperative slices.
         try:
-            if self.preload.get() and not self.preload_paused and not self.busy and not self.playing and self.source and not self.eof:
+            self.parallel_tick()
+            if self.preload.get() and not self.preload_paused and not self.busy and not self.playing and self.source and not self.eof and (not int(self.workers.get()) or not getattr(self,'parallel_jobs',[])):
                 deadline=time.monotonic()+0.012
                 while not self.eof and time.monotonic()<deadline:
                     self.advance()
@@ -302,6 +303,123 @@ class App:
         except Exception as e:
             self.preload_paused=True; self.status.set('Analiza w tle: '+str(e))
         finally:self.root.after(25,self.preload_tick)
+    def parallel_reset(self,keep_active=False):
+        self.parallel_pause()
+        if getattr(self,'cache_shared',False):
+            if keep_active:self.ensure_writable_cache()
+            else:self.cache.close(); self.cache=None; self.cache_shared=False
+        folder=getattr(self,'parallel_folder',None)
+        if folder: shutil.rmtree(folder,ignore_errors=True)
+        self.parallel_folder=None; self.parallel_jobs=[]; self.parallel_ready={}; self.parallel_running={}; self.parallel_failed=set(); self.parallel_cache_bytes=0; self.last_cache_measure=-100
+
+    def parallel_pause(self):
+        running=getattr(self,'parallel_running',{})
+        for job,proc in list(running.items()):
+            if proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(timeout=1)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+        running.clear()
+
+    def parallel_plan(self):
+        # Only checkpoints that already exist can seed independent jobs.
+        points=sorted({0,self.total,*[x for x in self.checkpoint_offsets if 0<x<self.total]})
+        if len(points)<3:return
+        self.parallel_jobs=list(zip(points,points[1:]))
+        self.parallel_folder=Path(tempfile.mkdtemp(prefix='parallel-',dir=DATA_DIR))
+
+    def parallel_tick(self):
+        if not getattr(self,'parallel_folder',None):return
+        if not self.preload.get() or self.preload_paused or not int(self.workers.get()):
+            self.parallel_pause(); return
+        for job,proc in list(self.parallel_running.items()):
+            rc=proc.poll()
+            if rc is None:continue
+            del self.parallel_running[job]
+            base=self.parallel_folder/str(job[0])
+            try:
+                meta=json.loads(base.with_suffix('.json').read_text(encoding='utf-8'))
+                cache=base.with_suffix('.bin')
+                if rc:raise ValueError('worker failed')
+                validate_segment_meta(meta,job,cache.stat().st_size)
+                if job[1]<self.total and not base.with_suffix('.end').is_file():raise ValueError('Missing end state')
+                self.parallel_ready[job]=(meta,cache,cache.stat().st_size)
+                if self.frames:self.update_frame_counter()
+            except (OSError,ValueError,KeyError):self.parallel_failed.add(job)
+            self.last_cache_measure=-100; self.draw_markers()
+        slots=max(0,int(self.workers.get())-len(self.parallel_running))
+        pending=[j for j in self.parallel_jobs if j not in self.parallel_ready and j not in self.parallel_running and j not in self.parallel_failed]
+        # Prefer the part of the log close to the visible position.
+        here=self.positions[self.index] if self.frames else 0
+        pending.sort(key=lambda j: 0 if j[0]<=here<j[1] else min(abs(here-j[0]),abs(here-j[1])))
+        for job in pending[:slots]:
+            base=self.parallel_folder/str(job[0])
+            args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'start':job[0],'end':job[1],'total':self.total,'base':str(base)}
+            try:
+                with base.with_suffix('.err').open('wb') as err:
+                    self.parallel_running[job]=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'--segment-worker',json.dumps(args)],stdout=subprocess.DEVNULL,stderr=err)
+            except OSError:self.parallel_failed.add(job)
+        if not self.parallel_running and not pending and self.parallel_failed:
+            # Keep completed ranges usable, but allow ordinary analysis again.
+            self.parallel_jobs=[]
+
+    def ensure_writable_cache(self):
+        if not getattr(self,'cache_shared',False):return
+        newcache=tempfile.TemporaryFile(dir=DATA_DIR)
+        try:
+            self.cache.seek(0); shutil.copyfileobj(self.cache,newcache)
+        except Exception:
+            newcache.close(); raise
+        self.cache.close(); self.cache=newcache; self.cache_shared=False
+
+    def prepare_ready(self,job):
+        meta,cache,_=self.parallel_ready[job]; end=job[1]; restored=None
+        if end<self.total:
+            restored=read_checkpoint(cache.with_suffix('.end'))
+            if restored[3]!=meta['base']+len(meta['frames'])-1:raise ValueError('Checkpoint frame mismatch')
+        c,r=int(self.active_params['cols']),int(self.active_params['rows'])
+        screen=Terminal(c,r); decoder=codecs.getincrementaldecoder(self.active_params['enc'])(errors='replace')
+        if restored:
+            screen.__dict__.update(thaw_state(restored[0],c,r)); decoder.setstate(restored[1])
+        stream=pyte.Stream(screen); stream.use_utf8=restored[2] if restored else not self.active_params['graphics']
+        return screen,decoder,stream
+
+    def finish_ready(self,job,terminal):
+        end=job[1]; self.screen,self.decoder,self.stream=terminal
+        self.filter=Filter(); self.source.seek(end); self.tokens=self.token_stream(); self.scanned=end; self.eof=end==self.total; self.cp_next=end//self.cp_step+1; self.last_vim_frame=end
+        self.lines_cache=[row_data(self.screen.buffer[y],self.screen.columns) for y in range(self.screen.lines)]; self.prev=list(self.lines_cache); self.first_render=True
+
+    def activate_ready(self,target):
+        choices=[j for j in getattr(self,'parallel_ready',{}) if j[0]<=target<=j[1]]
+        if not choices:return False
+        job=max(choices); meta,cache,_=self.parallel_ready[job]
+        # Open cached data read-only. No whole-segment copy on timeline jumps.
+        try:
+            terminal=self.prepare_ready(job)
+            newcache=cache.open('rb')
+        except Exception:
+            self.parallel_ready.pop(job,None); self.parallel_failed.add(job); self.draw_markers(); return False
+        self.cache.close(); self.cache=newcache; self.cache_shared=True; self.frames=list(meta['frames']); self.positions=[f[0] for f in self.frames]; self.frame_base=meta['base']; self.index=0
+        self.finish_ready(job,terminal)
+        return True
+
+    def extend_ready(self):
+        # If playback reaches the end of one range, reuse a completed next range.
+        # The first snapshot of each range is the checkpoint itself, not a new frame.
+        choices=[j for j in getattr(self,'parallel_ready',{}) if j[0]==self.scanned]
+        if not choices:return False
+        job=max(choices); meta,cache,_=self.parallel_ready[job]
+        if meta['base']!=self.frame_base+len(self.frames)-1:return False
+        try:
+            terminal=self.prepare_ready(job)
+            with cache.open('rb') as f:
+                _,off,size=meta['frames'][0]; f.seek(off)
+                if json.loads(zlib.decompress(f.read(size)))!=self.styled_frame(len(self.frames)-1):return False
+                self.ensure_writable_cache(); self.cache.seek(0,2); base=self.cache.tell(); f.seek(0); shutil.copyfileobj(f,self.cache)
+        except Exception:return False
+        self.frames.extend((pos,base+off,size) for pos,off,size in meta['frames'][1:]); self.positions.extend(f[0] for f in meta['frames'][1:]); self.finish_ready(job,terminal)
+        return True
+
     def selection_start(self,event):
         self.playing=False
         if self.busy:
@@ -326,7 +444,10 @@ class App:
     def info_text(self):
         self.update_cache_label()
         position='Brak logu' if not self.frames else f'Pozycja: {self.positions[self.index]/max(1,self.total):.2%} ({self.positions[self.index]:,} B) | fragment od {self.positions[0]/max(1,self.total):.2%}'
-        return position+'\n'+self.geometry_label.get()+'\n'+self.status.get()+'\n'+self.cache_label.get()
+        extra=''
+        if getattr(self,'parallel_folder',None):
+            extra=f'\nProcesy: {len(self.parallel_running)} / {self.workers.get()} | gotowe zakresy: {len(self.parallel_ready)} | nieudane: {len(self.parallel_failed)}'
+        return position+'\n'+self.geometry_label.get()+'\n'+self.status.get()+'\n'+self.cache_label.get()+extra
     def info_dialog(self):
         messagebox.showinfo('Informacje',self.info_text(),parent=self.root)
     def copy_text(self,value):
@@ -356,6 +477,8 @@ class App:
         if self.frames:
             a=left+span*self.positions[0]/self.total; b=left+span*min(self.scanned,self.total)/self.total
             c.create_rectangle(left,8,w-8,14,fill='#c5c5c5',outline=''); c.create_rectangle(a,8,b,14,fill='#839d85',outline='')
+        for start,end in getattr(self,'parallel_ready',{}):
+            c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#839d85',outline='')
         for b in self.settings['files'].get(self.path,{}).get('bookmarks',[]):
             x=left+span*min(1,max(0,b['offset']/self.total)); c.create_polygon(x-5,1,x+5,1,x+5,8,x,16,x-5,8,fill='#a66b18',outline='#70450e'); self.marker_items.append((x,b))
         if hasattr(self,'cp_dir'):
@@ -436,14 +559,17 @@ class App:
         try:
             now=time.monotonic()
             if now-getattr(self,'last_cache_measure',-100)>3:
+                folder=getattr(self,'parallel_folder',None)
+                self.parallel_cache_bytes=sum(p.stat().st_size for p in folder.iterdir() if p.is_file()) if folder else 0
                 self.disk_cache_bytes=sum(p.stat().st_size for p in CACHE_DIR.rglob('*.cp')) if CACHE_DIR.exists() else 0; self.last_cache_measure=now
                 self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()) if hasattr(self,'cp_dir') else []
                 self.draw_markers()
-            temporary=self.frames[-1][1]+self.frames[-1][2] if self.frames else 0
+            temporary=self.frames[-1][1]+self.frames[-1][2] if self.frames and not getattr(self,'cache_shared',False) else 0
+            temporary+=getattr(self,'parallel_cache_bytes',0)
             self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
         except OSError:pass
     def stop(self):
-        self.playing=False; self.preload_paused=True; self.cancel.set()
+        self.playing=False; self.preload_paused=True; self.cancel.set(); self.parallel_pause()
     def find_dialog(self):
         if self.busy or not self.frames:return
         self.playing=False
@@ -467,24 +593,26 @@ class App:
             else: widget=ttk.Entry(body,textvariable=variables[key],width=18)
             widget.grid(row=row,column=1,sticky='ew')
         ttk.Checkbutton(body,text='DEC graphics',variable=graphics).grid(row=6,column=0,columnspan=2,sticky='w')
-        preload=tk.BooleanVar(value=self.preload.get()); vim=tk.BooleanVar(value=self.vim.get()); trim=tk.BooleanVar(value=self.trim_copy.get()); cp=tk.StringVar(value=self.checkpoints.get())
+        preload=tk.BooleanVar(value=self.preload.get()); vim=tk.BooleanVar(value=self.vim.get()); trim=tk.BooleanVar(value=self.trim_copy.get()); cp=tk.StringVar(value=self.checkpoints.get()); workers=tk.StringVar(value=self.workers.get())
         ttk.Checkbutton(body,text='Analiza wyprzedzajaca w tle',variable=preload).grid(row=7,column=0,columnspan=2,sticky='w')
         ttk.Checkbutton(body,text='Tryb Vim',variable=vim).grid(row=8,column=0,columnspan=2,sticky='w')
         ttk.Checkbutton(body,text='Usuwaj spacje z konca kopiowanych wierszy',variable=trim).grid(row=9,column=0,columnspan=2,sticky='w')
         ttk.Label(body,text='Checkpointy (%)').grid(row=10,column=0,sticky='w')
         ttk.Combobox(body,textvariable=cp,values=['0','1','2','5','10'],state='readonly',width=16).grid(row=10,column=1,sticky='ew')
+        ttk.Label(body,text='Procesy rownolegle (0 = wylaczone)').grid(row=11,column=0,sticky='w')
+        ttk.Combobox(body,textvariable=workers,values=['0','2','4'],state='readonly',width=16).grid(row=11,column=1,sticky='ew')
         def apply():
             try:
                 c,r=int(variables['cols'].get()),int(variables['rows'].get()); codecs.lookup(variables['enc'].get())
                 if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
             except Exception as e:messagebox.showerror('Ustawienia',str(e),parent=win);return
             for key,var in variables.items():getattr(self,key).set(var.get())
-            self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
+            self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.workers.set(workers.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
             if self.path and messagebox.askyesno('Ustawienia','Przeladowac aktualny log z nowymi ustawieniami?',parent=self.root): self.reload()
-        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=11,column=0,sticky='e',padx=4)
-        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=11,column=1,sticky='ew')
+        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=12,column=0,sticky='e',padx=4)
+        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=12,column=1,sticky='ew')
     def restore_preferences(self):
-        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy'):
+        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
@@ -492,7 +620,7 @@ class App:
             if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
         except (ValueError,tk.TclError): pass
     def remember(self):
-        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy')}
+        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers')}
         self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
         if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
@@ -514,7 +642,7 @@ class App:
     def autosave(self):
         self.remember(); self.root.after(10000,self.autosave)
     def close(self):
-        self.remember(); self.hide_tip();
+        self.parallel_reset(); self.remember(); self.hide_tip();
         if self.source:self.source.close()
         if self.cache:self.cache.close()
         self.root.destroy()
@@ -600,16 +728,16 @@ class App:
             else: self.geometry_label.set(f'{c} x {r} | recznie')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
         except Exception as e:messagebox.showerror('Ustawienia',str(e));return
-        self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
+        self.parallel_reset(); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v19')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v20')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
-        self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.total=os.path.getsize(path)
+        self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.total=os.path.getsize(path)
         self.frames=[]; self.positions=[]; self.frame_base=1; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
-        self.block_size=int(self.batch.get()); self.cp_init(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
+        self.block_size=int(self.batch.get()); self.cp_init(); self.parallel_plan(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
         self.status.set('Log otwarty. Analiza na zadanie.'); self.resume_view=rec.get('view') if resume else None
         self.request('byte',resume) if resume else self.request('index',1)
     def style_colors(self,style):
@@ -635,7 +763,7 @@ class App:
             messagebox.showinfo('Checkpointy','Najpierw zatrzymaj biezaca analize.'); return
         import shutil
         if messagebox.askyesno('Checkpointy','Usun punkty kontrolne aktualnego logu i ustawien?'):
-            shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=1; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
+            self.parallel_reset(keep_active=True); shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=1; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
             self.preload_paused=False
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
             if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
@@ -744,7 +872,7 @@ class App:
         self.stream=pyte.Stream(self.screen); self.stream.use_utf8=restored[2] if restored else not self.active_params['graphics']
         self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=start//self.cp_step+1; self.last_vim_frame=start
         self.frame_base=restored[3] if restored else 1
-        self.cache.close(); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.frames=[]; self.positions=[]; self.prev=None; self.index=0
+        self.cache.close(); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.frames=[]; self.positions=[]; self.prev=None; self.index=0
         self.lines_cache=[row_data(self.screen.buffer[y],c) for y in range(r)]; self.first_render=True; self.append_frame(start,self.lines_cache)
 
     def token_stream(self):
@@ -758,9 +886,11 @@ class App:
         tail=self.filter.feed(self.decoder.decode(b'',final=True),final=True)
         if tail: yield offset,tail
     def append_frame(self,pos,text):
+        self.ensure_writable_cache()
         raw=zlib.compress(json.dumps(text,ensure_ascii=False,separators=(',',':')).encode('utf-8'),1); self.cache.seek(0,2); off=self.cache.tell(); self.cache.write(raw)
         self.frames.append((pos,off,len(raw))); self.positions.append(pos); self.prev=list(text)
     def advance(self):
+        if self.extend_ready():return True
         try: pos,token=next(self.tokens)
         except StopIteration: self.eof=True; self.scanned=self.total; return False
         self.scanned=pos; self.stream.feed(token)
@@ -801,7 +931,8 @@ class App:
         return self.tags[style]
     def update_frame_counter(self):
         base=self.frame_base
-        label=f'Klatka {base+self.index:,} / {base+len(self.frames)-1:,}'
+        last=max([base+len(self.frames)-1]+[v[0]['base']+len(v[0]['frames'])-1 for v in getattr(self,'parallel_ready',{}).values()])
+        label=f'Klatka {base+self.index:,} / {last:,}'
         self.pos.configure(text=label+f' | {self.positions[self.index]/max(1,self.total):.2%}')
     def show(self,i):
         if not self.frames:return
@@ -839,7 +970,8 @@ class App:
     def request(self,kind,target):
         if self.busy or not self.frames:return
         if kind=='byte':
-            if target<self.positions[0] or target>self.scanned: self.seek_checkpoint(target)
+            if target<self.positions[0] or target>self.scanned:
+                if not self.activate_ready(target): self.seek_checkpoint(target)
         self.busy=True; self.cancel.clear(); self.job=(kind,target); self.search_cursor=self.index; self.inside=False
         if kind=='search': self.inside=target[0] in self.frame(self.index).casefold()
         self.root.after(1,self.work)
@@ -919,7 +1051,51 @@ class App:
                 self.status.set('Zapisano ekran.')
             except OSError as e:messagebox.showerror('Blad',str(e))
 
+def validate_segment_meta(meta,job,file_size):
+    start,end=job
+    frames=meta['frames']
+    if meta['end']!=end or type(meta['base']) is not int or meta['base']<1 or not frames or frames[0][0]!=start:raise ValueError('Invalid segment index')
+    prev_pos=start; prev_end=0
+    for pos,off,size in frames:
+        if not (prev_pos<=pos<=end and off>=prev_end and size>0 and off+size<=file_size):raise ValueError('Invalid cached frame')
+        prev_pos=pos; prev_end=off+size
+
+
+def read_checkpoint(path):
+    payload=CheckpointReader(io.BytesIO(zlib.decompress(path.read_bytes()))).load()
+    if len(payload)!=4 or type(payload[3]) is not int or payload[3]<1:raise ValueError('Invalid checkpoint')
+    return payload
+
+
+def segment_worker(args):
+    a=App.__new__(App); a.path=args['path']; a.active_params=args['params']; a.total=args['total']; start,end=args['start'],args['end']; base=Path(args['base']); cp=Path(args['cp_dir'])
+    st=os.stat(a.path)
+    if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed')
+    c,r=int(a.active_params['cols']),int(a.active_params['rows']); a.screen=Terminal(c,r); a.decoder=codecs.getincrementaldecoder(a.active_params['enc'])(errors='replace'); a.filter=Filter(); a.frame_base=1
+    expected=None; end_data=None
+    if end<a.total:
+        end_data=(cp/(str(end)+'.cp')).read_bytes(); expected=CheckpointReader(io.BytesIO(zlib.decompress(end_data))).load()
+        if len(expected)!=4 or type(expected[3]) is not int or expected[3]<1:raise ValueError('Invalid end checkpoint')
+    if start:
+        state,dec,utf8,a.frame_base=read_checkpoint(cp/(str(start)+'.cp'))
+        a.screen.__dict__.update(thaw_state(state,c,r)); a.decoder.setstate(dec)
+    else:utf8=not a.active_params['graphics']
+    a.stream=pyte.Stream(a.screen); a.stream.use_utf8=utf8; a.block_size=int(a.active_params['batch']); a.cp_pct=0; a.frames=[]; a.positions=[]; a.prev=None; a.scanned=start; a.eof=False; a.last_vim_frame=start; a.first_render=True
+    with open(a.path,'rb') as a.source, open(base.with_suffix('.bin'),'w+b') as a.cache:
+        a.source.seek(start); a.tokens=a.token_stream(); a.lines_cache=[row_data(a.screen.buffer[y],c) for y in range(r)]; a.append_frame(start,a.lines_cache)
+        while not a.eof and (a.scanned<end or end==a.total):a.advance()
+        if end<a.total:
+            if a.scanned!=end or a.frame_base+len(a.frames)-1!=expected[3]:raise ValueError('Checkpoint frame mismatch')
+            expected_screen=Terminal(c,r); expected_screen.__dict__.update(thaw_state(expected[0],c,r))
+            if [row_data(expected_screen.buffer[y],c) for y in range(r)]!=a.prev:raise ValueError('Checkpoint screen mismatch')
+    st=os.stat(a.path)
+    if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed')
+    if end_data is not None:base.with_suffix('.end').write_bytes(end_data)
+    tmp=base.with_suffix('.tmp'); tmp.write_text(json.dumps({'base':a.frame_base,'end':end,'frames':a.frames}),encoding='utf-8'); os.replace(tmp,base.with_suffix('.json'))
+
 if __name__=='__main__':
+    if len(sys.argv)>2 and sys.argv[1]=='--segment-worker':
+        segment_worker(json.loads(sys.argv[2])); sys.exit(0)
     root=tk.Tk(); app=App(root)
     if len(sys.argv)>1:
         root.wait_visibility()
