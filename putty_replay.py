@@ -161,7 +161,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v12'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v13'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -186,10 +186,10 @@ class App:
         self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
         self.query=tk.StringVar(); self.geometry_label=tk.StringVar(value='237 x 64')
         controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
-        self.play_label=tk.StringVar(value='▶')
-        for label, action, hint in [('⏪',lambda:self.jump(-100),'Cofnij 100 klatek'),('⏮',lambda:self.jump(-1),'Cofnij 1 klatke'),('▶',self.toggle,'Odtwarzaj / pauza'),('⏭',lambda:self.jump(1),'Dalej 1 klatka'),('⏩',lambda:self.jump(100),'Dalej 100 klatek'),('■',self.stop,'Stop / przerwij analize')]:
-            btn=ttk.Button(controls,text=label,command=action,width=3)
-            if label=='▶': btn.configure(textvariable=self.play_label)
+        self.icons={name:self.transport_icon(name) for name in ('rewind','prev','play','pause','next','forward','stop')}
+        for name, action, hint in [('rewind',lambda:self.jump(-100),'Cofnij 100 klatek'),('prev',lambda:self.jump(-1),'Cofnij 1 klatke'),('play',self.toggle,'Odtwarzaj / pauza'),('next',lambda:self.jump(1),'Dalej 1 klatka'),('forward',lambda:self.jump(100),'Dalej 100 klatek'),('stop',self.stop,'Stop / przerwij analize')]:
+            btn=ttk.Button(controls,image=self.icons[name],command=action)
+            if name=='play': self.play_button=btn
             btn.pack(side='left',padx=2); self.bind_hint(btn,lambda h=hint:h)
         ttk.Label(controls,text='FPS').pack(side='left',padx=(12,4)); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000'],width=5,state='readonly').pack(side='left')
         info=ttk.Button(controls,text='ⓘ',width=3,command=self.info_dialog); info.pack(side='right'); self.bind_hint(info,self.info_text)
@@ -198,7 +198,7 @@ class App:
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.tip=None
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); root.after(80,self.poll)
-        self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False)
+        self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
         self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
         fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
@@ -224,15 +224,41 @@ class App:
         vm.add_command(label='Lewy gorny rog',command=self.home_view)
         em=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Ustawienia',menu=em)
         em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
-        em.add_checkbutton(label='Tryb Vim (nastepne otwarcie)',variable=self.vim)
-        cm=tk.Menu(em,tearoff=False); em.add_cascade(label='Checkpointy',menu=cm)
-        for value in ('0','1','2','5','10'): cm.add_radiobutton(label='Wylaczone' if value=='0' else value+'%',variable=self.checkpoints,value=value)
         em.add_command(label='Przeladuj z nowymi ustawieniami',command=self.reload,accelerator='Ctrl+R')
         em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
         root.bind('<Control-f>',lambda e:self.find_dialog()); root.bind('<F3>',lambda e:self.search(1)); root.bind('<Shift-F3>',lambda e:self.search(-1)); root.bind('<Control-s>',lambda e:self.save()); root.bind('<Control-plus>',lambda e:self.zoom(1)); root.bind('<Control-equal>',lambda e:self.zoom(1)); root.bind('<Control-minus>',lambda e:self.zoom(-1))
         root.bind('<Control-r>',lambda e:self.reload()); root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
         root.after(10000,self.autosave)
+        root.after(100,self.preload_tick)
+    def transport_icon(self,name):
+        image=tk.PhotoImage(width=24,height=18)
+        ink='#303030'
+        def rect(x,y,w,h): image.put(ink,to=(x,y,x+w,y+h))
+        def triangle(x,d,w=9):
+            for i in range(w):
+                height=max(1,14-i*14//w); xx=x+i if d==1 else x+w-1-i
+                rect(xx,9-height//2,1,height)
+        if name=='play':triangle(7,1,11)
+        elif name=='pause':rect(6,3,4,12);rect(14,3,4,12)
+        elif name=='stop':rect(6,3,12,12)
+        elif name=='prev':rect(4,2,2,14);triangle(8,-1,10)
+        elif name=='next':triangle(6,1,10);rect(18,2,2,14)
+        elif name=='rewind':triangle(3,-1);triangle(12,-1)
+        elif name=='forward':triangle(3,1);triangle(12,1)
+        return image
+    def preload_tick(self):
+        # Single owner of emulator/cache/Tk state; bounded cooperative slices.
+        try:
+            if self.preload.get() and not self.preload_paused and not self.busy and not self.playing and self.source and not self.eof:
+                deadline=time.monotonic()+0.012
+                while not self.eof and time.monotonic()<deadline:
+                    self.advance()
+                self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,} | {self.positions[self.index]/max(1,self.total):.2%}')
+                self.status.set(f'Analiza w tle: {self.scanned/max(1,self.total):.1%}' if not self.eof else 'Analiza zakonczona.')
+        except Exception as e:
+            self.preload_paused=True; self.status.set('Analiza w tle: '+str(e))
+        finally:self.root.after(25,self.preload_tick)
     def selection_start(self,event):
         self.playing=False
         if self.busy:
@@ -261,6 +287,7 @@ class App:
     def info_dialog(self):
         messagebox.showinfo('Informacje',self.info_text(),parent=self.root)
     def copy_text(self,value):
+        if self.trim_copy.get(): value="\n".join(line.rstrip(" \t") for line in value.split("\n"))
         # WSLg clipboard bridge can corrupt Tk X11 selections. Transfer Unicode
         # as ASCII base64 through stdin to Windows PowerShell, without shell interpolation.
         if os.name=='posix' and ('WSL_DISTRO_NAME' in os.environ or 'microsoft' in os.uname().release.lower()):
@@ -318,7 +345,7 @@ class App:
             self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
         except OSError:pass
     def stop(self):
-        self.playing=False; self.cancel.set()
+        self.playing=False; self.preload_paused=True; self.cancel.set()
     def find_dialog(self):
         if self.busy or not self.frames:return
         self.playing=False
@@ -328,6 +355,8 @@ class App:
             if term:self.search(1)
             else:self.show(self.index)
     def terminal_dialog(self):
+        if self.busy:
+            messagebox.showinfo('Ustawienia','Najpierw zakoncz lub zatrzymaj biezaca analize.'); return
         win=tk.Toplevel(self.root); win.title('Terminal i dekodowanie'); win.transient(self.root); win.grab_set(); win.resizable(False,False)
         body=ttk.Frame(win,padding=16); body.pack(fill='both',expand=True)
         ttk.Label(body,textvariable=self.geometry_label).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,10))
@@ -340,18 +369,24 @@ class App:
             else: widget=ttk.Entry(body,textvariable=variables[key],width=18)
             widget.grid(row=row,column=1,sticky='ew')
         ttk.Checkbutton(body,text='DEC graphics',variable=graphics).grid(row=6,column=0,columnspan=2,sticky='w')
-        ttk.Label(body,text='Zmiany dotycza kolejnego otwarcia logu.').grid(row=7,column=0,columnspan=2,pady=10)
+        preload=tk.BooleanVar(value=self.preload.get()); vim=tk.BooleanVar(value=self.vim.get()); trim=tk.BooleanVar(value=self.trim_copy.get()); cp=tk.StringVar(value=self.checkpoints.get())
+        ttk.Checkbutton(body,text='Analiza wyprzedzajaca w tle',variable=preload).grid(row=7,column=0,columnspan=2,sticky='w')
+        ttk.Checkbutton(body,text='Tryb Vim',variable=vim).grid(row=8,column=0,columnspan=2,sticky='w')
+        ttk.Checkbutton(body,text='Usuwaj spacje z konca kopiowanych wierszy',variable=trim).grid(row=9,column=0,columnspan=2,sticky='w')
+        ttk.Label(body,text='Checkpointy (%)').grid(row=10,column=0,sticky='w')
+        ttk.Combobox(body,textvariable=cp,values=['0','1','2','5','10'],state='readonly',width=16).grid(row=10,column=1,sticky='ew')
         def apply():
             try:
                 c,r=int(variables['cols'].get()),int(variables['rows'].get()); codecs.lookup(variables['enc'].get())
                 if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
             except Exception as e:messagebox.showerror('Ustawienia',str(e),parent=win);return
             for key,var in variables.items():getattr(self,key).set(var.get())
-            self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.pending_terminal_settings=True; self.remember(); win.destroy()
-        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=8,column=0,sticky='e',padx=4)
-        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=8,column=1,sticky='ew')
+            self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
+            if self.path and messagebox.askyesno('Ustawienia','Przeladowac aktualny log z nowymi ustawieniami?',parent=self.root): self.reload()
+        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=11,column=0,sticky='e',padx=4)
+        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=11,column=1,sticky='ew')
     def restore_preferences(self):
-        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim'):
+        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
@@ -359,7 +394,7 @@ class App:
             if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
         except (ValueError,tk.TclError): pass
     def remember(self):
-        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim')}
+        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy')}
         self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
         if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
@@ -441,7 +476,7 @@ class App:
             else: self.geometry_label.set(f'{c} x {r} | recznie')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
         except Exception as e:messagebox.showerror('Ustawienia',str(e));return
-        self.pending_terminal_settings=False; self.playing=False; self.reset_view=True
+        self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
@@ -468,10 +503,14 @@ class App:
         self.cp_dir=self.cp_root/hashlib.sha256(key.encode()).hexdigest()
         self.cp_next=0; self.last_vim_frame=0; self.cp_error=None; self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit())
     def clear_checkpoints(self):
+        if self.busy:
+            messagebox.showinfo('Checkpointy','Najpierw zatrzymaj biezaca analize.'); return
         import shutil
         if messagebox.askyesno('Checkpointy','Usun wszystkie zapisane punkty kontrolne?'):
-            shutil.rmtree(CACHE_DIR,ignore_errors=True); self.last_cache_measure=-100; self.update_cache_label()
+            shutil.rmtree(CACHE_DIR,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=0; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
+            self.preload_paused=False
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
+            if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
     def maybe_checkpoint(self):
         pct=int(self.checkpoints.get())
         if not pct or self.scanned<self.cp_next or self.scanned==0:return
@@ -489,6 +528,7 @@ class App:
             while size>16*1024*1024 and files:
                 p=files.pop(0); size-=p.stat().st_size; p.unlink()
         except Exception as e:self.cp_error=str(e); self.status.set('Checkpoint: '+str(e))
+        self.last_cache_measure=-100
     def seek_checkpoint(self,target):
         pct=int(self.checkpoints.get()); choices=[]
         if pct:
@@ -546,7 +586,7 @@ class App:
             self.screen.dirty.clear(); self.first_render=False
         return True
     def poll(self):
-        self.update_cache_label(); self.play_label.set('Ⅱ' if self.playing else '▶'); self.root.after(150,self.poll)
+        self.update_cache_label(); self.play_button.configure(image=self.icons['pause' if self.playing else 'play']); self.root.after(150,self.poll)
     def styled_frame(self,i):
         _,off,size=self.frames[i]; self.cache.seek(off); return json.loads(zlib.decompress(self.cache.read(size)))
     def frame(self,i):
