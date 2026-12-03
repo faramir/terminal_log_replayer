@@ -194,7 +194,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v16'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v17'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -228,7 +228,7 @@ class App:
         info=ttk.Button(controls,image=self.icons['info'],command=self.info_dialog); info.pack(side='right'); self.bind_hint(info,self.info_text)
         self.pos=ttk.Label(controls,text='Klatka: 0 / 0'); self.pos.pack(side='left',padx=12)
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
-        self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.tip=None
+        self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); root.after(80,self.poll)
         self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
@@ -372,11 +372,66 @@ class App:
         if self.tip is not None and getattr(self,'tip_bookmark',None)==b:return
         self.hide_tip(); self.tip_bookmark=b; self.tip=tk.Toplevel(self.root); self.tip.wm_overrideredirect(True); self.tip.geometry(f'+{event.x_root+12}+{event.y_root+18}')
         tk.Label(self.tip,text=f"{b['name']}  |  {b['offset']/max(1,self.total):.2%}  |  {b['offset']:,} B",background='#ffffdc',foreground='#222222',relief='solid',borderwidth=1,padx=6,pady=4).pack()
+    def axis_offset(self,event):
+        w=event.widget.winfo_width()
+        return round(self.total*min(1,max(0,(event.x-8)/max(1,w-16))))
+    def cancel_marker_click(self):
+        if self.marker_pending is not None:
+            self.root.after_cancel(self.marker_pending); self.marker_pending=None
     def marker_click(self,event):
-        if self.busy:return
+        self.cancel_marker_click()
+        if self.busy or not self.path:return
         b=self.nearest_marker(event)
         if b:
-            self.hide_tip(); self.playing=False; self.request('byte',b['offset'])
+            path=self.path
+            def go():
+                self.marker_pending=None
+                if self.path==path and not self.busy:
+                    self.hide_tip(); self.playing=False; self.request('byte',b['offset'])
+            self.marker_pending=self.root.after(500,go)
+    def marker_double(self,event):
+        self.cancel_marker_click(); self.hide_tip()
+        if self.busy or not self.path:return 'break'
+        b=self.nearest_marker(event)
+        if b and not b.get('checkpoint'):self.edit_bookmark(b)
+        else:self.add_bookmark(b['offset'] if b else self.axis_offset(event))
+        return 'break'
+    def slider_double(self,event):
+        if self.slider_pending is not None:
+            self.root.after_cancel(self.slider_pending); self.slider_pending=None
+        self.slider_double_active=True
+        if not self.busy and self.path:self.add_bookmark(self.axis_offset(event))
+        return 'break'
+    def slider_menu(self,event):
+        return self.marker_menu(event,slider=True)
+    def marker_menu(self,event,slider=False):
+        self.cancel_marker_click(); self.hide_tip()
+        if self.busy or not self.path:return 'break'
+        self.playing=False
+        b=None if slider else self.nearest_marker(event)
+        offset=b['offset'] if b else self.axis_offset(event)
+        menu=tk.Menu(self.root,tearoff=False)
+        menu.add_command(label='Dodaj zakladke...',command=lambda:self.add_bookmark(offset))
+        if b and not b.get('checkpoint'):
+            menu.add_command(label='Zmien nazwe...',command=lambda:self.edit_bookmark(b))
+            menu.add_command(label='Usun zakladke',command=lambda:self.edit_bookmark(b,delete=True))
+        menu.add_command(label='Przejdz tutaj',command=lambda:self.request('byte',offset))
+        try:menu.tk_popup(event.x_root,event.y_root)
+        finally:menu.grab_release()
+        return 'break'
+    def edit_bookmark(self,b,delete=False):
+        if not self.path or self.busy:return
+        self.playing=False
+        items=self.settings['files'].get(self.path,{}).get('bookmarks',[])
+        if b not in items:return
+        if delete:
+            if not messagebox.askyesno('Zakladka',f"Usunac zakladke {b['name']}?",parent=self.root):return
+            items.remove(b)
+        else:
+            name=simpledialog.askstring('Zakladka','Nowa nazwa:',initialvalue=b['name'],parent=self.root)
+            if not name or not name.strip():return
+            b['name']=name.strip()
+        self.remember(); self.draw_markers()
     def update_cache_label(self):
         try:
             now=time.monotonic()
@@ -467,12 +522,12 @@ class App:
         self.recent_menu.delete(0,'end')
         for path in self.settings['recent']:
             self.recent_menu.add_command(label=path,command=lambda p=path:self.open(p))
-    def add_bookmark(self):
+    def add_bookmark(self,offset=None):
         if not self.path or not self.frames or self.busy:return
         self.playing=False
         name=simpledialog.askstring('Zakladka','Nazwa:',parent=self.root)
         if not name or not name.strip():return
-        self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.positions[self.index]})
+        self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.positions[self.index] if offset is None else max(0,min(self.total,int(offset)))})
         self.remember(); self.draw_markers()
     def bookmarks(self):
         if not self.path or self.busy:return
@@ -513,38 +568,14 @@ class App:
             if os.path.isdir(parent):return parent
         return os.getcwd()
     def choose_log(self):
-        win=tk.Toplevel(self.root); win.title('Otworz log'); win.geometry('800x500'); win.transient(self.root); win.grab_set()
-        folder=tk.StringVar(value=self.initial_directory()); filename=tk.StringVar(); all_files=tk.BooleanVar(value=True); result=[]; entries={}
-        top=ttk.Frame(win,padding=6); top.pack(fill='x')
-        entry=ttk.Entry(top,textvariable=folder); entry.pack(side='left',fill='x',expand=True)
-        body=ttk.Frame(win); body.pack(fill='both',expand=True,padx=6)
-        tree=ttk.Treeview(body,columns=('size',),show='tree headings',selectmode='browse'); tree.heading('#0',text='Nazwa'); tree.heading('size',text='Rozmiar'); tree.column('size',width=140,anchor='e',stretch=False); tree.pack(side='left',fill='both',expand=True)
-        sy=ttk.Scrollbar(body,orient='vertical',command=tree.yview); sy.pack(side='right',fill='y'); tree.configure(yscrollcommand=sy.set)
-        def refresh():
-            try:
-                path=Path(folder.get()).expanduser().resolve(); items=[]
-                for item in path.iterdir():
-                    try:
-                        directory=item.is_dir()
-                        if directory or (item.is_file() and (all_files.get() or item.suffix.lower() in ('.log','.txt'))):items.append((not directory,item.name.casefold(),item, None if directory else item.stat().st_size))
-                    except OSError:continue
-            except OSError as e:messagebox.showerror('Katalog',str(e),parent=win);return
-            folder.set(str(path)); filename.set(''); tree.delete(*tree.get_children()); entries.clear()
-            for _,__,item,size in sorted(items,key=lambda v:(v[0],v[1])):
-                iid=tree.insert('','end',text=('[DIR] ' if size is None else '')+item.name,values=('' if size is None else human_size(size),)); entries[iid]=item
-        def up():folder.set(str(Path(folder.get()).parent));refresh()
-        def select(event=None):
-            ids=tree.selection()
-            if ids:filename.set(entries[ids[0]].name)
-        def accept(event=None):
-            if not filename.get():return
-            path=Path(folder.get())/filename.get()
-            if path.is_dir():folder.set(str(path));refresh();return
-            if not path.is_file():messagebox.showerror('Plik','Nie znaleziono pliku.',parent=win);return
-            result.append(str(path.resolve()));win.destroy()
-        ttk.Button(top,text='Przejdz',command=refresh).pack(side='left',padx=3); ttk.Button(top,text='Poziom wyzej',command=up).pack(side='left')
-        entry.bind('<Return>',lambda e:refresh()); tree.bind('<<TreeviewSelect>>',select); tree.bind('<Double-1>',lambda e:(select(),accept())); tree.bind('<Return>',accept)
-        bottom=ttk.Frame(win,padding=6);bottom.pack(fill='x'); ttk.Checkbutton(bottom,text='Wszystkie pliki',variable=all_files,command=refresh).pack(anchor='w'); field=ttk.Entry(bottom,textvariable=filename);field.pack(side='left',fill='x',expand=True);field.bind('<Return>',accept);ttk.Button(bottom,text='Otworz',command=accept).pack(side='left',padx=4);ttk.Button(bottom,text='Anuluj',command=win.destroy).pack(side='left');win.bind('<Escape>',lambda e:win.destroy());refresh();win.wait_window();return result[0] if result else None
+        self.playing=False
+        path=filedialog.askopenfilename(parent=self.root,title='Otworz log PuTTY',initialdir=self.initial_directory(),filetypes=[('Wszystkie pliki','*'),('Logi PuTTY','*.log'),('Pliki tekstowe','*.txt')])
+        if not path:return None
+        try:size=human_size(os.path.getsize(path))
+        except OSError as e:
+            messagebox.showerror('Plik',str(e),parent=self.root);return None
+        if messagebox.askokcancel('Otworz log',f'{os.path.basename(path)}\nRozmiar: {size}\n\nOtworzyc plik?',parent=self.root):return path
+        return None
     def open(self,path=None,reload=False):
         if self.busy:return
         if path is None: path=self.choose_log()
@@ -572,7 +603,7 @@ class App:
         self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v16')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v17')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.total=os.path.getsize(path)
@@ -783,8 +814,15 @@ class App:
         # Only seek on release, not for each mouse movement.
         pass
     def seek_release(self,event):
+        if self.slider_double_active:
+            self.slider_double_active=False; return 'break'
+        if self.slider_pending is not None:self.root.after_cancel(self.slider_pending); self.slider_pending=None
         if not self.frames or self.busy:return
-        self.playing=False; target=int(self.slider.get()); self.request('byte',target)
+        self.playing=False; target=int(self.slider.get()); path=self.path
+        def go():
+            self.slider_pending=None
+            if self.path==path and not self.busy:self.request('byte',target)
+        self.slider_pending=self.root.after(500,go)
     def request(self,kind,target):
         if self.busy or not self.frames:return
         if kind=='byte':
