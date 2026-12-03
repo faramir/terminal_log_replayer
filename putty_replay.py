@@ -161,7 +161,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v13'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v14'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -171,6 +171,7 @@ class App:
             with open(self.settings_path,encoding='utf-8') as f: self.settings=json.load(f)
         except (OSError,ValueError): self.settings={}
         self.settings.setdefault('files',{}); self.settings.setdefault('recent',[])
+        self.parked={}; self.tab_paths=[]; self.last_dir=self.settings.get('last_dir') or (os.path.dirname(self.settings['recent'][0]) if self.settings['recent'] else os.getcwd())
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         style=ttk.Style(root)
         style.theme_use('clam')
@@ -185,14 +186,15 @@ class App:
         self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
         self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
         self.query=tk.StringVar(); self.geometry_label=tk.StringVar(value='237 x 64')
+        self.tab_bar=ttk.Frame(root,padding=(8,4,8,0)); self.tab_bar.pack(fill='x')
         controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
-        self.icons={name:self.transport_icon(name) for name in ('rewind','prev','play','pause','next','forward','stop')}
+        self.icons={name:self.transport_icon(name) for name in ('rewind','prev','play','pause','next','forward','stop','info')}
         for name, action, hint in [('rewind',lambda:self.jump(-100),'Cofnij 100 klatek'),('prev',lambda:self.jump(-1),'Cofnij 1 klatke'),('play',self.toggle,'Odtwarzaj / pauza'),('next',lambda:self.jump(1),'Dalej 1 klatka'),('forward',lambda:self.jump(100),'Dalej 100 klatek'),('stop',self.stop,'Stop / przerwij analize')]:
             btn=ttk.Button(controls,image=self.icons[name],command=action)
             if name=='play': self.play_button=btn
             btn.pack(side='left',padx=2); self.bind_hint(btn,lambda h=hint:h)
         ttk.Label(controls,text='FPS').pack(side='left',padx=(12,4)); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000'],width=5,state='readonly').pack(side='left')
-        info=ttk.Button(controls,text='ⓘ',width=3,command=self.info_dialog); info.pack(side='right'); self.bind_hint(info,self.info_text)
+        info=ttk.Button(controls,image=self.icons['info'],command=self.info_dialog); info.pack(side='right'); self.bind_hint(info,self.info_text)
         self.pos=ttk.Label(controls,text='Klatka: 0 / 0'); self.pos.pack(side='left',padx=12)
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.tip=None
@@ -205,6 +207,7 @@ class App:
         fm.add_command(label='Otworz...',command=self.open,accelerator='Ctrl+O')
         self.recent_menu=tk.Menu(fm,tearoff=False); fm.add_cascade(label='Ostatnie pliki',menu=self.recent_menu)
         fm.add_command(label='Zamknij program',command=self.close)
+        fm.add_command(label='Zamknij karte',command=self.close_tab,accelerator='Ctrl+W')
         bm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Zakladki',menu=bm)
         bm.add_command(label='Dodaj zakladke...',command=self.add_bookmark,accelerator='Ctrl+B')
         bm.add_command(label='Zarzadzaj zakladkami...',command=self.bookmarks)
@@ -225,10 +228,13 @@ class App:
         em=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Ustawienia',menu=em)
         em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
         em.add_command(label='Przeladuj z nowymi ustawieniami',command=self.reload,accelerator='Ctrl+R')
-        em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
+        em.add_command(label='Usun checkpointy aktualnego logu i ustawien',command=self.clear_checkpoints)
         root.bind('<Control-f>',lambda e:self.find_dialog()); root.bind('<F3>',lambda e:self.search(1)); root.bind('<Shift-F3>',lambda e:self.search(-1)); root.bind('<Control-s>',lambda e:self.save()); root.bind('<Control-plus>',lambda e:self.zoom(1)); root.bind('<Control-equal>',lambda e:self.zoom(1)); root.bind('<Control-minus>',lambda e:self.zoom(-1))
         root.bind('<Control-r>',lambda e:self.reload()); root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
-        root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
+        root.bind('<Control-w>',lambda e:self.close_tab()); root.bind('<Control-Tab>',lambda e:self.cycle_tab(1)); root.bind('<Control-Shift-Tab>',lambda e:self.cycle_tab(-1))
+        for key,delta in [('Left',-1),('Right',1),('Up',-1),('Down',1),('Prior',-100),('Next',100)]:
+            root.bind('<'+key+'>',lambda e,n=delta:self.key_jump(e,n)); self.text.bind('<'+key+'>',lambda e,n=delta:self.key_jump(e,n))
+        root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent(); self.refresh_tabs()
         root.after(10000,self.autosave)
         root.after(100,self.preload_tick)
     def transport_icon(self,name):
@@ -246,6 +252,11 @@ class App:
         elif name=='next':triangle(6,1,10);rect(18,2,2,14)
         elif name=='rewind':triangle(3,-1);triangle(12,-1)
         elif name=='forward':triangle(3,1);triangle(12,1)
+        elif name=='info':
+            for y in range(1,17):
+                for x in range(4,20):
+                    if 42 <= (x-11.5)**2+(y-8.5)**2 <= 64: rect(x,y,1,1)
+            rect(11,4,2,2); rect(11,8,2,5)
         return image
     def preload_tick(self):
         # Single owner of emulator/cache/Tk state; bounded cooperative slices.
@@ -339,10 +350,11 @@ class App:
             now=time.monotonic()
             if now-getattr(self,'last_cache_measure',-100)>3:
                 self.disk_cache_bytes=sum(p.stat().st_size for p in CACHE_DIR.rglob('*.cp')) if CACHE_DIR.exists() else 0; self.last_cache_measure=now
-                self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()) if hasattr(self,'cp_dir') else []
+                self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()) if self.path and getattr(self,'cp_dir',None) else []
                 self.draw_markers()
             temporary=self.frames[-1][1]+self.frames[-1][2] if self.frames else 0
-            self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
+            parked_bytes=sum(st['frames'][-1][1]+st['frames'][-1][2] for st in self.parked.values() if st['frames'])
+            self.cache_label.set(f'Cache karty: {temporary/1048576:.2f} MiB | inne karty: {parked_bytes/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
         except OSError:pass
     def stop(self):
         self.playing=False; self.preload_paused=True; self.cancel.set()
@@ -395,7 +407,7 @@ class App:
         except (ValueError,tk.TclError): pass
     def remember(self):
         self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy')}
-        self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
+        self.settings['last_dir']=self.last_dir; self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size
         if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
             rec.update(offset=self.positions[self.index], view=[self.text.xview()[0],self.text.yview()[0]], params=self.active_params, signature=self.signature)
@@ -410,6 +422,9 @@ class App:
         self.remember(); self.hide_tip();
         if self.source:self.source.close()
         if self.cache:self.cache.close()
+        for state in self.parked.values():
+            for key in ('source','cache'):
+                if state.get(key):state[key].close()
         self.root.destroy()
     def refresh_recent(self):
         self.recent_menu.delete(0,'end')
@@ -452,7 +467,65 @@ class App:
         self.font_size=max(6,min(30,self.font_size+delta))
         self.base_font.configure(size=self.font_size)
         for font in self.fonts.values(): font.configure(size=self.font_size)
+    # Each inactive tab retains its own emulator, incremental decoder and temporary
+    # frame cache. Only the active tab runs cooperative processing callbacks.
+    SESSION_FIELDS = ('path','signature','active_params','source','cache','total','frames','positions','index','scanned','eof','prev','screen','filter','stream','decoder','block_size','tokens','lines_cache','first_render','cp_root','cp_dir','cp_next','cp_error','checkpoint_offsets','last_vim_frame','preload_paused','pending_terminal_settings','resume_view','reset_view','play_clock')
+    SESSION_VARS = ('cols','rows','enc','batch','graphics','auto_geometry','vim','query','geometry_label','status')
+    def key_jump(self,event,n):
+        if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Listbox,ttk.Scale)):return
+        self.jump(n); return 'break'
+    def refresh_tabs(self):
+        for child in self.tab_bar.winfo_children():child.destroy()
+        for path in self.tab_paths:
+            btn=ttk.Button(self.tab_bar,text=os.path.basename(path),style='Accent.TButton' if path==self.path else 'TButton',command=lambda p=path:self.open(p))
+            btn.pack(side='left',padx=2); self.bind_hint(btn,lambda p=path:p)
+        ttk.Button(self.tab_bar,text='+',width=3,command=self.open).pack(side='left',padx=2)
+        if self.path:ttk.Button(self.tab_bar,text='x',width=3,command=self.close_tab).pack(side='right')
+    def park_current(self):
+        if not self.path:return
+        self.playing=False; self.remember()
+        state={k:getattr(self,k,None) for k in self.SESSION_FIELDS}
+        state['vars']={k:getattr(self,k).get() for k in self.SESSION_VARS}
+        state['view']=(self.text.xview()[0],self.text.yview()[0])
+        self.parked[self.path]=state
+        self.path=None; self.source=None; self.cache=None; self.frames=[]; self.positions=[]; self.total=0; self.scanned=0; self.index=0; self.eof=True; self.pending_terminal_settings=False
+    def activate_tab(self,path):
+        state=self.parked.pop(path)
+        for k in self.SESSION_FIELDS:setattr(self,k,state[k])
+        for k,v in state['vars'].items():getattr(self,k).set(v)
+        self.playing=False; self.busy=False; self.cancel.clear(); self.reset_view=False; self.resume_view=None
+        self.slider.configure(to=max(1,self.total)); self.show(self.index)
+        self.text.xview_moveto(state['view'][0]); self.text.yview_moveto(state['view'][1]); self.last_cache_measure=-100; self.update_cache_label(); self.refresh_tabs()
+    def cycle_tab(self,n):
+        if self.path in self.tab_paths:self.open(self.tab_paths[(self.tab_paths.index(self.path)+n)%len(self.tab_paths)])
+        return 'break'
+    def close_tab(self):
+        if self.busy or not self.path:return
+        path=self.path; self.park_current(); state=self.parked.pop(path)
+        for k in ('source','cache'):
+            if state[k]:state[k].close()
+        self.tab_paths.remove(path)
+        if self.tab_paths:self.activate_tab(self.tab_paths[-1])
+        else:
+            self.text.configure(state='normal'); self.text.delete('1.0','end'); self.text.configure(state='disabled'); self.slider.configure(to=1); self.slider.set(0); self.pos.configure(text='Klatka: 0 / 0'); self.status.set('Wybierz log.'); self.refresh_tabs(); self.draw_markers()
     def open(self,path=None,reload=False):
+        if self.busy:return
+        if path is None:
+            directory=os.path.dirname(self.path) if self.path else self.last_dir
+            path=filedialog.askopenfilename(initialdir=directory if os.path.isdir(directory) else os.getcwd(),filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')])
+        if not path:return
+        path=os.path.abspath(path)
+        if reload:self._open_file(path,True); return
+        if path==self.path:return
+        self.hide_tip(); old=self.path; self.park_current()
+        if path in self.parked:self.activate_tab(path)
+        else:
+            self.query.set(''); self._open_file(path)
+            if self.path==path:self.tab_paths.append(path)
+            elif old in self.parked:self.activate_tab(old)
+        if self.path:self.last_dir=os.path.dirname(self.path)
+        self.refresh_tabs(); self.remember()
+    def _open_file(self,path=None,reload=False):
         if self.busy:return
         if path is None: path=filedialog.askopenfilename(initialdir=os.getcwd(),filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')])
         if not path:return
@@ -465,7 +538,7 @@ class App:
         resume=rec.get('offset',0)
         if resume and not reload and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?'):resume=0
         for key,value in rec.get('params',{}).items():
-            if key != 'vim' and not getattr(self,'pending_terminal_settings',False):getattr(self,key).set(value)
+            if not getattr(self,'pending_terminal_settings',False):getattr(self,key).set(value)
         try:
             c,r=int(self.cols.get()),int(self.rows.get()); enc=self.enc.get(); codecs.lookup(enc)
             if self.auto_geometry.get():
@@ -503,11 +576,12 @@ class App:
         self.cp_dir=self.cp_root/hashlib.sha256(key.encode()).hexdigest()
         self.cp_next=0; self.last_vim_frame=0; self.cp_error=None; self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit())
     def clear_checkpoints(self):
+        if not self.path:return
         if self.busy:
             messagebox.showinfo('Checkpointy','Najpierw zatrzymaj biezaca analize.'); return
         import shutil
-        if messagebox.askyesno('Checkpointy','Usun wszystkie zapisane punkty kontrolne?'):
-            shutil.rmtree(CACHE_DIR,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=0; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
+        if messagebox.askyesno('Checkpointy','Usun punkty kontrolne aktualnego logu i aktualnego zestawu ustawien?'):
+            shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=0; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
             self.preload_paused=False
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
             if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
@@ -670,7 +744,7 @@ class App:
                 self.status.set(('Przerwano. ' if self.cancel.is_set() else ('Nie znaleziono w aktualnym fragmencie; wczesniejszy fragment dostepny suwakiem. ' if self.positions[0]>0 else 'Nie znaleziono. ') if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
                 if self.playing:
                     if self.eof and self.index>=len(self.frames)-1:self.playing=False
-                    else:self.root.after(1,self.tick)
+                    else:self.schedule_tick(1)
             else:
                 self.status.set(f'Analiza na zadanie: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} klatek.'); self.root.after(1,self.work)
         except Exception as e:
@@ -687,11 +761,14 @@ class App:
         if self.playing:
             self.play_clock=time.monotonic()
             if not self.busy:self.tick()
+    def schedule_tick(self,delay):
+        path=self.path; clock=self.play_clock
+        self.root.after(delay,lambda: self.tick() if self.path==path and self.play_clock==clock else None)
     def tick(self):
         if self.playing and not self.busy:
             now=time.monotonic(); speed=int(self.speed.get()); elapsed=now-self.play_clock
             if elapsed<max(1/speed,1/30):
-                self.root.after(max(1,int(1000*(max(1/speed,1/30)-elapsed))),self.tick); return
+                self.schedule_tick(max(1,int(1000*(max(1/speed,1/30)-elapsed)))); return
             count=max(1,int(elapsed*speed)); self.play_clock=now
             self.request('index',self.index+min(count, max(1,speed//5)))
     def search(self,direction):
