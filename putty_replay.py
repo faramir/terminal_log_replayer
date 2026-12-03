@@ -73,13 +73,28 @@ def color(value,default):
     if re.fullmatch(r'[0-9a-fA-F]{6}',value):return '#'+value
     return default
 
+def detect_geometry(data):
+    # Heuristic: inspect only the initial 1 MiB, without executing controls.
+    # Vim paints unused rows with a tilde and spaces, often to the right edge.
+    regions = [int(x) for x in re.findall(rb'\x1b\[1;(\d+)r', data) if 5 <= int(x) <= 200]
+    widths = [len(x)+1 for x in re.findall(rb'~( {19,499})(?=\x1b\[)', data)]
+    from collections import Counter
+    width, count = Counter(widths).most_common(1)[0] if widths else (None, 0)
+    coords = [(int(y),int(x)) for y,x in re.findall(rb'\x1b\[(\d+);(\d+)[Hf]',data)]
+    max_col = max((x for y,x in coords),default=0)
+    max_row = max((y for y,x in coords),default=0)
+    rows = regions[0] if regions and max_row <= regions[0] else None
+    # Do not claim that a cursor position alone identifies the screen width.
+    cols = width if count >= 2 and width >= max_col else None
+    return cols, rows
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v5'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v6'); root.geometry('1100x750')
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         top = ttk.Frame(root, padding=8); top.pack(fill='x')
         ttk.Button(top, text='Otworz log', command=self.open).pack(side='left')
-        self.cols = tk.StringVar(value='237'); self.rows = tk.StringVar(value='64'); self.enc = tk.StringVar(value='utf-8')
+        self.auto_geometry=tk.BooleanVar(value=True); self.cols = tk.StringVar(value='237'); self.rows = tk.StringVar(value='64'); self.enc = tk.StringVar(value='utf-8')
         for label, var, width in [('Kolumny',self.cols,6),('Wiersze',self.rows,6),('Kodowanie',self.enc,12)]:
             ttk.Label(top,text=label).pack(side='left',padx=(12,3)); ttk.Entry(top,textvariable=var,width=width).pack(side='left')
         ttk.Button(top,text='Zapisz ekran',command=self.save).pack(side='right'); ttk.Button(top,text='Kopiuj ekran',command=self.copy).pack(side='right',padx=5)
@@ -90,20 +105,34 @@ class App:
         self.batch=tk.StringVar(value='1024'); self.graphics=tk.BooleanVar(value=True)
         ttk.Label(controls,text='B/klatke').pack(side='left',padx=4); ttk.Combobox(controls,textvariable=self.batch,values=['32','64','128','256','512','1024','4096','16384','65536'],width=5,state='readonly').pack(side='left')
         ttk.Checkbutton(top,text='DEC graphics',variable=self.graphics).pack(side='left',padx=5)
+        ttk.Checkbutton(controls,text='Auto rozmiar',variable=self.auto_geometry).pack(side='left',padx=5)
         self.pos=ttk.Label(controls,text='0 / 0'); self.pos.pack(side='right')
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=10,pady=5); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         search=ttk.Frame(root,padding=8); search.pack(fill='x'); self.query=tk.StringVar(); ttk.Label(search,text='Szukaj tekstu:').pack(side='left'); e=ttk.Entry(search,textvariable=self.query); e.pack(side='left',fill='x',expand=True,padx=5); e.bind('<Return>',lambda _:self.search(1)); ttk.Button(search,text='Wstecz',command=lambda:self.search(-1)).pack(side='left'); ttk.Button(search,text='Dalej',command=lambda:self.search(1)).pack(side='left'); ttk.Button(search,text='Przerwij',command=self.cancel.set).pack(side='right')
-        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
+        viewbar=ttk.Frame(root,padding=(8,0)); viewbar.pack(fill='x'); self.geometry_label=tk.StringVar(value='237 x 64'); ttk.Label(viewbar,textvariable=self.geometry_label).pack(side='left'); ttk.Button(viewbar,text='A-',command=lambda:self.zoom(-1)).pack(side='left',padx=5); ttk.Button(viewbar,text='A+',command=lambda:self.zoom(1)).pack(side='left'); ttk.Button(viewbar,text='Lewy gorny rog',command=self.home_view).pack(side='left',padx=5)
+        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.text.tag_configure('hit',background='#fbbf24',foreground='black')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); ttk.Label(root,textvariable=self.status,padding=8).pack(fill='x'); root.after(80,self.poll)
+    def home_view(self):
+        self.text.xview_moveto(0); self.text.yview_moveto(0)
+    def zoom(self, delta):
+        self.font_size=max(6,min(30,self.font_size+delta))
+        self.base_font.configure(size=self.font_size)
+        for font in self.fonts.values(): font.configure(size=self.font_size)
     def open(self):
         if self.busy:return
         path=filedialog.askopenfilename(filetypes=[('Logi','*.log *.txt'),('Wszystkie','*.*')]);
         if not path:return
         try:
             c,r=int(self.cols.get()),int(self.rows.get()); enc=self.enc.get(); codecs.lookup(enc)
+            if self.auto_geometry.get():
+                with open(path,'rb') as probe: dc,dr=detect_geometry(probe.read(1024*1024))
+                c,r=dc or c,dr or r
+                self.cols.set(str(c)); self.rows.set(str(r))
+                self.geometry_label.set(f'{c} x {r} | auto: '+('kolumny ' if dc else '')+('wiersze' if dr else '')+('brak pewnych danych' if not (dc or dr) else ''))
+            else: self.geometry_label.set(f'{c} x {r} | recznie')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
         except Exception as e:messagebox.showerror('Ustawienia',str(e));return
-        self.playing=False
+        self.playing=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(); self.total=os.path.getsize(path)
@@ -163,6 +192,8 @@ class App:
         if not self.frames:return
         self.index=max(0,min(i,len(self.frames)-1)); self.updating=True; self.slider.set(self.positions[self.index]); self.updating=False
         self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,} | {self.positions[self.index]/max(1,self.total):.1%} logu')
+        x=self.text.xview()[0]; yview=self.text.yview()[0]
+        if self.reset_view: x=yview=0; self.reset_view=False
         self.text.configure(state='normal'); self.text.delete('1.0','end'); 
         for y,row in enumerate(self.styled_frame(self.index)):
             if y:self.text.insert('end','\n')
@@ -176,7 +207,7 @@ class App:
                 hit=self.text.search(term,pos,stopindex='end',nocase=True)
                 if not hit:break
                 pos=f'{hit}+{len(term)}c'; self.text.tag_add('hit',hit,pos)
-        self.text.configure(state='disabled')
+        self.text.configure(state='disabled'); self.text.xview_moveto(x); self.text.yview_moveto(yview)
     def slide(self,v):
         # Only seek on release, not for each mouse movement.
         pass
