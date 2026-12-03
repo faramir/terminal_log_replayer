@@ -23,6 +23,8 @@ import queue
 import zlib
 import tempfile
 import bisect
+import mmap
+from collections import Counter
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 try:
@@ -177,20 +179,62 @@ def color(value,default):
     if re.fullmatch(r'[0-9a-fA-F]{6}',value):return '#'+value
     return default
 
+def geometry_evidence(data):
+    """Scan bytes, not terminal frames. Cursor addresses are only lower bounds."""
+    regions=Counter(); widths=Counter(); ruler=Counter(); requested=Counter()
+    max_col=max_row=0
+    # Bounded patterns; mmap avoids loading or decoding a large file into RAM.
+    pattern=re.compile(rb'\x1b\[(?:(?P<row>[0-9]{1,5});(?P<col>[0-9]{1,5})[Hf]|1;(?P<region>[0-9]{1,5})r|8;(?P<height>[0-9]{1,5});(?P<width>[0-9]{1,5})t)|~(?P<spaces> {19,499})(?=\x1b\[)')
+    for match in pattern.finditer(data):
+        if match['row'] is not None:
+            y,x=int(match['row']),int(match['col'])
+            max_row=max(max_row,y); max_col=max(max_col,x)
+        elif match['region'] is not None:
+            y=int(match['region']); max_row=max(max_row,y)
+            if 5<=y<=200:regions[y]+=1
+        elif match['height'] is not None:
+            y,x=int(match['height']),int(match['width'])
+            if 5<=y<=200 and 10<=x<=500:
+                requested[(x,y)]+=1; max_row=max(max_row,y); max_col=max(max_col,x)
+        else:widths[len(match['spaces'])+1]+=1
+    # A Vim ruler followed by a relative move and Top/All/Bot or percentage
+    # usually ends one cell before the right margin. This is a heuristic.
+    for m in re.finditer(rb'\x1b\[([0-9]{1,3});([0-9]{1,3})H([0-9]{1,8},[0-9-]{1,8})\x1b\[([0-9]{1,3})C(Top|All|Bot|[0-9]{1,3}%)(?=\x1b|[\r\n]|$)',data):
+        y,x=int(m[1]),int(m[2]); end=x+len(m[3])+int(m[4])+len(m[5])-1
+        if 5<=y<=200 and 10<=end<500:
+            max_col=max(max_col,end); max_row=max(max_row,y); ruler[end+1]+=1
+    # Prefer the largest *credible* width, not the most frequent early one.
+    candidates={x for x,n in widths.items() if n>=2}
+    candidates.update(x for x,n in ruler.items() if n>=2 or (n and widths[x]))
+    candidates.update(x for x,y in requested)
+    # A single ruler can still provide a useful estimate when no other
+    # evidence fits the lower bound (e.g. logs without tilde-filled rows).
+    if not any(x>=max_col for x in candidates):candidates.update(ruler)
+    credible=[x for x in candidates if x>=max_col]
+    cols=max(credible) if credible else None
+    heights=set(regions)|{y for x,y in requested}
+    rows=max(heights) if heights and max(heights)>=max_row else None
+    return {'cols':cols,'rows':rows,'min_cols':max_col,'min_rows':max_row,
+            'widths':sorted(candidates),'heights':sorted(heights)}
+
 def detect_geometry(data):
-    # Heuristic: inspect only the initial 1 MiB, without executing controls.
-    # Vim paints unused rows with a tilde and spaces, often to the right edge.
-    regions = [int(x) for x in re.findall(rb'\x1b\[1;(\d+)r', data) if 5 <= int(x) <= 200]
-    widths = [len(x)+1 for x in re.findall(rb'~( {19,499})(?=\x1b\[)', data)]
-    from collections import Counter
-    width, count = Counter(widths).most_common(1)[0] if widths else (None, 0)
-    coords = [(int(y),int(x)) for y,x in re.findall(rb'\x1b\[(\d+);(\d+)[Hf]',data)]
-    max_col = max((x for y,x in coords),default=0)
-    max_row = max((y for y,x in coords),default=0)
-    rows = regions[0] if regions and max_row <= regions[0] else None
-    # Do not claim that a cursor position alone identifies the screen width.
-    cols = width if count >= 2 and width >= max_col else None
-    return cols, rows
+    evidence=geometry_evidence(data)
+    return evidence['cols'],evidence['rows']
+
+def scan_geometry(path, fallback_cols, fallback_rows):
+    with open(path,'rb') as f:
+        if os.fstat(f.fileno()).st_size:
+            with mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+                e=geometry_evidence(data)
+        else:e=geometry_evidence(b'')
+    # Unknown dimensions: never choose below an observed in-range address.
+    c=e['cols'] or max(fallback_cols,min(500,e['min_cols']))
+    r=e['rows'] or max(fallback_rows,min(200,e['min_rows']))
+    notes=['auto: caly log']
+    if not e['cols'] or not e['rows']:notes.append('wymiary czesciowo szacowane')
+    if len(e['widths'])>1 or len(e['heights'])>1:notes.append('mozliwe zmiany rozmiaru; uzyto jednego rozmiaru')
+    if e['min_cols']>500 or e['min_rows']>200:notes.append('adres poza limitem emulatora')
+    return c,r,' | '.join(notes),e
 
 # Verify actual glyph advances: Tk can silently substitute a proportional font.
 FONT_SAMPLE = "".join(chr(n) for n in range(32, 127))
@@ -233,9 +277,71 @@ def configure_cell_style(font, base, bold, italic, underline, strike):
     if cell_width(font) != cell_width(base):
         font.configure(weight='normal', slant='roman')
 
+class FineReplay:
+    """Independent exact-byte preview, using only trusted compatible checkpoints."""
+    stride=65536
+    def __init__(self,path,params,cp_dir,total,cp_enabled):
+        self.path=path; self.params=dict(params); self.cp_dir=cp_dir; self.total=total
+        self.cp_enabled=cp_enabled; self.anchors={}; self.offset=0; self.reset(0)
+
+    def reset(self,target):
+        c,r=int(self.params['cols']),int(self.params['rows'])
+        self.screen=Terminal(c,r); self.decoder=codecs.getincrementaldecoder(self.params['enc'])(errors='replace')
+        self.filter=Filter(); self.offset=0; self.finalized=False
+        utf8=not self.params['graphics']
+        choices={offset:None for offset in self.anchors if offset<=target}
+        if self.cp_enabled:
+            for path in self.cp_dir.glob('*.cp'):
+                if path.stem.isdigit() and 0<int(path.stem)<=target:
+                    choices.setdefault(int(path.stem),path)
+        for offset,path in sorted(choices.items(),reverse=True):
+            try:
+                if path is None:state,dec,use_utf8,number=copy.deepcopy(self.anchors[offset])
+                else:state,dec,use_utf8,number=read_checkpoint(path)
+                if (state['columns'],state['lines'])!=(c,r):continue
+                restored=thaw_state(state,c,r)
+                self.decoder.setstate(dec)
+                self.screen.__dict__.update(restored); self.offset=offset; utf8=use_utf8
+                break
+            except Exception:continue
+        self.stream=pyte.Stream(self.screen); self.stream.use_utf8=utf8
+
+    def begin(self,target):
+        target=max(0,min(self.total,int(target)))
+        if target<self.offset:
+            self.reset(target)
+        elif target>self.offset:
+            # Reuse an in-memory anchor or an existing checkpoint ahead of us.
+            if any(self.offset<off<=target for off in self.anchors) or (self.cp_enabled and target>self.offset+self.stride and any(p.stem.isdigit() and self.offset<int(p.stem)<=target for p in self.cp_dir.glob('*.cp'))):self.reset(target)
+        return target
+
+    def remember_anchor(self,offset,screen,decoder,stream):
+        self.anchors[offset]=copy.deepcopy((freeze_state(screen.__dict__),decoder.getstate(),stream.use_utf8,1))
+        while len(self.anchors)>8:del self.anchors[next(iter(self.anchors))]
+
+    def advance_to(self,target,deadline):
+        # Short slices keep the GUI responsive. Partial UTF-8/ANSI stays in
+        # the incremental decoder/filter rather than becoming visible garbage.
+        with open(self.path,'rb') as f:
+            f.seek(self.offset)
+            while self.offset<target and time.monotonic()<deadline:
+                next_anchor=(self.offset//self.stride+1)*self.stride
+                block=f.read(min(16384,target-self.offset,next_anchor-self.offset))
+                if not block:raise OSError('Log changed during byte preview')
+                self.stream.feed(self.filter.feed(self.decoder.decode(block)))
+                self.offset+=len(block)
+                if self.offset==next_anchor and self.filter.state=='text' and not self.decoder.getstate()[0]:
+                    self.remember_anchor(self.offset,self.screen,self.decoder,self.stream)
+        if self.offset==self.total and not self.finalized:
+            self.stream.feed(self.filter.feed(self.decoder.decode(b'',final=True),final=True)); self.finalized=True
+        return self.offset==target
+
+    def rows(self):
+        return [row_data(self.screen.buffer[y],self.screen.columns) for y in range(self.screen.lines)]
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v22'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v23'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -258,6 +364,7 @@ class App:
         root.option_add('*Menu.font', (tkfont.nametofont('TkDefaultFont',root=root).actual('family'),10))
         self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
         self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
+        self.fine_step=tk.StringVar(value='16'); self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None
         self.query=tk.StringVar(); self.geometry_label=tk.StringVar(value='237 x 64')
         controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
         self.icons={name:self.transport_icon(name) for name in ('rewind','prev','play','pause','next','forward','stop','info')}
@@ -289,6 +396,7 @@ class App:
         sm.add_command(label='Szukaj tekstu...',command=self.find_dialog,accelerator='Ctrl+F')
         sm.add_command(label='Nastepne wystapienie',command=lambda:self.search(1),accelerator='F3')
         sm.add_command(label='Poprzednie wystapienie',command=lambda:self.search(-1),accelerator='Shift+F3')
+        sm.add_command(label='Ostatni wynik wyszukiwania',command=lambda:messagebox.showinfo('Szukaj',self.search_summary or 'Nie wyszukiwano tekstu.',parent=self.root))
         vm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Widok',menu=vm)
         tm=tk.Menu(vm,tearoff=False); vm.add_cascade(label='Motyw terminala',menu=tm)
         for name in THEMES: tm.add_radiobutton(label=name,variable=self.theme,value=name,command=self.apply_theme)
@@ -308,6 +416,8 @@ class App:
         root.bind('<Control-r>',lambda e:self.reload()); root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
         for key,delta in [('Left',-1),('Up',-1),('Right',1),('Down',1),('Prior',-100),('Next',100)]:
             root.bind('<'+key+'>',lambda e,n=delta:self.key_jump(e,n)); self.text.bind('<'+key+'>',lambda e,n=delta:self.key_jump(e,n))
+        for key,delta in [('Left',-1),('Up',-1),('Right',1),('Down',1)]:
+            root.bind('<Shift-'+key+'>',lambda e,n=delta:self.key_fine(e,n)); self.text.bind('<Shift-'+key+'>',lambda e,n=delta:self.key_fine(e,n)); self.slider.bind('<Shift-'+key+'>',lambda e,n=delta:self.key_fine(e,n))
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh_recent()
         root.after(10000,self.autosave)
         root.after(100,self.preload_tick)
@@ -392,7 +502,7 @@ class App:
         slots=max(0,int(self.workers.get())-len(self.parallel_running))
         pending=[j for j in self.parallel_jobs if j not in self.parallel_ready and j not in self.parallel_running and j not in self.parallel_failed]
         # Prefer the part of the log close to the visible position.
-        here=self.positions[self.index] if self.frames else 0
+        here=(getattr(self,'fine_offset',None) if getattr(self,'fine_offset',None) is not None else self.positions[self.index]) if self.frames else 0
         pending.sort(key=lambda j: 0 if j[0]<=here<j[1] else min(abs(here-j[0]),abs(here-j[1])))
         for job in pending[:slots]:
             base=self.parallel_folder/str(job[0])
@@ -485,11 +595,11 @@ class App:
         x=max(0,min(event.x_root+8,self.root.winfo_screenwidth()-self.tip.winfo_reqwidth()-8)); self.tip.geometry(f'+{x}+{event.y_root+20}')
     def info_text(self):
         self.update_cache_label()
-        position='Brak logu' if not self.frames else f'Pozycja: {self.positions[self.index]/max(1,self.total):.2%} ({self.positions[self.index]:,} B) | fragment od {self.positions[0]/max(1,self.total):.2%}'
+        position='Brak logu' if not self.frames else f'Pozycja: {self.visible_offset()/max(1,self.total):.2%} ({self.visible_offset():,} B) | fragment od {self.positions[0]/max(1,self.total):.2%}'
         extra=''
         if getattr(self,'parallel_folder',None):
             extra=f'\nProcesy: {len(self.parallel_running)} / {self.workers.get()} | gotowe zakresy: {len(self.parallel_ready)} | nieudane: {len(self.parallel_failed)}'
-        return position+'\n'+self.geometry_label.get()+'\n'+self.status.get()+'\n'+self.cache_label.get()+extra
+        return position+'\n'+self.geometry_label.get()+'\n'+self.status.get()+'\n'+self.cache_label.get()+extra+('\n'+self.search_summary if self.search_summary else '')
     def info_dialog(self):
         messagebox.showinfo('Informacje',self.info_text(),parent=self.root)
     def copy_text(self,value):
@@ -521,6 +631,9 @@ class App:
             c.create_rectangle(left,8,w-8,14,fill='#c5c5c5',outline=''); c.create_rectangle(a,8,b,14,fill='#839d85',outline='')
         for start,end in getattr(self,'parallel_ready',{}):
             c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#839d85',outline='')
+        if self.search_range is not None:
+            lo,hi=self.search_range
+            c.create_line(left+span*lo/self.total,15,left+span*hi/self.total,15,fill='#9755a3',width=2)
         for b in self.settings['files'].get(self.path,{}).get('bookmarks',[]):
             x=left+span*min(1,max(0,b['offset']/self.total)); c.create_polygon(x-5,1,x+5,1,x+5,8,x,16,x-5,8,fill='#a66b18',outline='#70450e'); self.marker_items.append((x,b))
         if hasattr(self,'cp_dir'):
@@ -618,7 +731,8 @@ class App:
         term=simpledialog.askstring('Szukaj tekstu','Tekst:',initialvalue=self.query.get(),parent=self.root)
         if term is not None:
             self.query.set(term)
-            if term:self.search(1)
+            if term:self.search(1,fresh=True)
+            elif self.fine_rows is not None:self.render_rows(self.fine_rows)
             else:self.show(self.index)
     def terminal_dialog(self):
         if self.busy:
@@ -628,7 +742,7 @@ class App:
         ttk.Label(body,textvariable=self.geometry_label).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,10))
         variables={key:tk.StringVar(value=getattr(self,key).get()) for key in ('cols','rows','enc','batch')}
         auto=tk.BooleanVar(value=self.auto_geometry.get()); graphics=tk.BooleanVar(value=self.graphics.get())
-        ttk.Checkbutton(body,text='Automatyczny rozmiar',variable=auto).grid(row=1,column=0,columnspan=2,sticky='w')
+        ttk.Checkbutton(body,text='Automatyczny rozmiar (skanuj caly log)',variable=auto).grid(row=1,column=0,columnspan=2,sticky='w')
         for row,(label,key) in enumerate([('Kolumny','cols'),('Wiersze','rows'),('Kodowanie','enc'),('Bajty / klatke','batch')],2):
             ttk.Label(body,text=label).grid(row=row,column=0,sticky='w',pady=4,padx=(0,12))
             if key=='batch': widget=ttk.Combobox(body,textvariable=variables[key],values=['32','64','128','256','512','1024','4096','16384','65536'],state='readonly',width=16)
@@ -643,18 +757,21 @@ class App:
         ttk.Combobox(body,textvariable=cp,values=['0','1','2','5','10'],state='readonly',width=16).grid(row=10,column=1,sticky='ew')
         ttk.Label(body,text='Procesy rownolegle (0 = wylaczone)').grid(row=11,column=0,sticky='w')
         ttk.Combobox(body,textvariable=workers,values=['0','2','4'],state='readonly',width=16).grid(row=11,column=1,sticky='ew')
+        fine=tk.StringVar(value=self.fine_step.get())
+        ttk.Label(body,text='Krok Shift+strzalka (bajty)').grid(row=12,column=0,sticky='w')
+        ttk.Combobox(body,textvariable=fine,values=['1','2','4','8','16','32','64','128'],state='readonly',width=16).grid(row=12,column=1,sticky='ew')
         def apply():
             try:
                 c,r=int(variables['cols'].get()),int(variables['rows'].get()); codecs.lookup(variables['enc'].get())
                 if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
             except Exception as e:messagebox.showerror('Ustawienia',str(e),parent=win);return
             for key,var in variables.items():getattr(self,key).set(var.get())
-            self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.workers.set(workers.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
+            self.fine_step.set(fine.get()); self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.workers.set(workers.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
             if self.path and messagebox.askyesno('Ustawienia','Przeladowac aktualny log z nowymi ustawieniami?',parent=self.root): self.reload()
-        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=12,column=0,sticky='e',padx=4)
-        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=12,column=1,sticky='ew')
+        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=13,column=0,sticky='e',padx=4)
+        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=13,column=1,sticky='ew')
     def restore_preferences(self):
-        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers'):
+        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
@@ -663,11 +780,11 @@ class App:
             if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
         except (ValueError,tk.TclError): pass
     def remember(self):
-        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers')}
+        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step')}
         self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size; self.settings['font_family']=self.font_preference
         if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
-            rec.update(offset=self.positions[self.index], view=[self.text.xview()[0],self.text.yview()[0]], params=self.active_params, signature=self.signature)
+            rec.update(offset=self.visible_offset(), fine=self.fine_offset is not None, view=[self.text.xview()[0],self.text.yview()[0]], params=self.active_params, signature=self.signature)
         try:
             with data_lock(self.settings_path+'.lock'):
                 try:
@@ -698,7 +815,7 @@ class App:
         self.playing=False
         name=simpledialog.askstring('Zakladka','Nazwa:',parent=self.root)
         if not name or not name.strip():return
-        self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.positions[self.index] if offset is None else max(0,min(self.total,int(offset)))})
+        self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.visible_offset() if offset is None else max(0,min(self.total,int(offset)))})
         self.remember(); self.draw_markers()
     def bookmarks(self):
         if not self.path or self.busy:return
@@ -783,6 +900,52 @@ class App:
     def key_jump(self,event,n):
         if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Listbox,ttk.Scale)):return
         self.jump(n); return 'break'
+    def key_fine(self,event,n):
+        if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Listbox)):return
+        self.step_bytes(n); return 'break'
+    def visible_offset(self):
+        return self.fine_offset if self.fine_offset is not None else self.positions[self.index]
+    def visible_text(self):
+        if self.fine_rows is not None:return '\n'.join(''.join(t for t,_ in row).rstrip() for row in self.fine_rows)
+        return self.frame(self.index)
+    def step_bytes(self,direction):
+        if self.busy or not self.frames:return
+        self.playing=False
+        try:
+            target=max(0,min(self.total,self.visible_offset()+direction*max(1,min(128,int(self.fine_step.get())))))
+            if target==self.visible_offset():return
+            self.start_fine(target)
+        except Exception as e:
+            messagebox.showerror('Krok bajtowy',str(e),parent=self.root)
+    def start_fine(self,target):
+        try:
+            if self.fine_replay is None:
+                self.fine_replay=FineReplay(self.path,self.active_params,self.cp_dir,self.total,bool(self.cp_pct))
+                self.fine_replay.reset(target)
+            # The live decoder can seed the independent preview when it is
+            # at a safe earlier boundary. Avoid starting from zero needlessly.
+            if self.fine_replay.offset<self.scanned<=target and not self.eof and self.filter.state=='text' and not self.decoder.getstate()[0]:
+                self.fine_replay.remember_anchor(self.scanned,self.screen,self.decoder,self.stream)
+            self.fine_target=self.fine_replay.begin(target)
+            self.cancel.clear(); self.busy=True; self.job=('fine',self.fine_target)
+            self.root.after(1,self.fine_work)
+        except Exception as e:
+            self.busy=False; messagebox.showerror('Krok bajtowy',str(e),parent=self.root)
+    def fine_work(self):
+        try:
+            if self.cancel.is_set():
+                self.busy=False; self.update_frame_counter(); self.status.set('Przerwano krok bajtowy.'); return
+            if self.fine_replay.advance_to(self.fine_target,time.monotonic()+0.025):
+                self.fine_rows=self.fine_replay.rows(); self.fine_offset=self.fine_target
+                self.busy=False; self.slider.set(self.fine_offset); self.render_rows(self.fine_rows)
+                if self.resume_view:
+                    self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
+                self.update_frame_counter(); self.status.set('Podglad bajtowy; standardowe klatki i checkpointy bez zmian.')
+            else:
+                self.pos.configure(text=f'Krok bajtowy: {self.fine_replay.offset:,} / {self.fine_target:,} B')
+                self.root.after(1,self.fine_work)
+        except Exception as e:
+            self.busy=False; self.fine_replay=None; self.update_frame_counter(); messagebox.showerror('Krok bajtowy',str(e),parent=self.root)
     def initial_directory(self):
         for path in ([self.path] if self.path else []) + self.settings.get('recent',[]):
             parent=os.path.dirname(path)
@@ -814,17 +977,17 @@ class App:
         try:
             c,r=int(self.cols.get()),int(self.rows.get()); enc=self.enc.get(); codecs.lookup(enc)
             if self.auto_geometry.get():
-                with open(path,'rb') as probe: dc,dr=detect_geometry(probe.read(1024*1024))
-                c,r=dc or c,dr or r
+                c,r,description,evidence=scan_geometry(path,c,r)
                 self.cols.set(str(c)); self.rows.set(str(r))
-                self.geometry_label.set(f'{c} x {r} | auto: '+('kolumny ' if dc else '')+('wiersze' if dr else '')+('brak pewnych danych' if not (dc or dr) else ''))
+                self.geometry_label.set(f'{c} x {r} | {description}')
             else: self.geometry_label.set(f'{c} x {r} | recznie')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
         except Exception as e:messagebox.showerror('Ustawienia',str(e));return
         self.parallel_reset(); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v22')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v23')
+        self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.total=os.path.getsize(path)
@@ -832,7 +995,10 @@ class App:
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
         self.block_size=int(self.batch.get()); self.cp_init(); self.parallel_plan(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
         self.status.set('Log otwarty. Analiza na zadanie.'); self.resume_view=rec.get('view') if resume else None
-        self.request('byte',resume) if resume else self.request('index',1)
+        if resume and rec.get('fine'):
+            self.start_fine(resume)
+        elif resume:self.request('byte',resume)
+        else:self.request('index',1)
     def style_colors(self,style):
         fg,bg,*_=style; background,foreground,palette=THEMES.get(self.theme.get(),THEMES['Dark'])
         fg=palette.get(fg,color(fg,foreground)); bg=palette.get(bg,color(bg,background))
@@ -856,7 +1022,7 @@ class App:
             messagebox.showinfo('Checkpointy','Najpierw zatrzymaj biezaca analize.'); return
         import shutil
         if messagebox.askyesno('Checkpointy','Usun punkty kontrolne aktualnego logu i ustawien?'):
-            self.parallel_reset(keep_active=True); shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=1; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
+            self.parallel_reset(keep_active=True); self.fine_replay=None; shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=1; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
             self.preload_paused=False
             self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
             if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
@@ -1023,18 +1189,26 @@ class App:
             name='style'+str(len(self.tags)); self.text.tag_configure(name,foreground=fg,background=bg,font=self.fonts[key]); self.tags[style]=name
         return self.tags[style]
     def update_frame_counter(self):
+        if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='search':
+            self.show_search_progress(); return
+        if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='fine':
+            self.pos.configure(text=f'Krok bajtowy: {self.fine_replay.offset:,} / {self.fine_target:,} B'); return
+        if getattr(self,'fine_offset',None) is not None:
+            offset=self.fine_offset; self.pos.configure(text=f'Bajt {offset:,} / {self.total:,} | {offset/max(1,self.total):.2%}'); return
         base=self.frame_base
         last=max([base+len(self.frames)-1]+[v[0]['base']+len(v[0]['frames'])-1 for v in getattr(self,'parallel_ready',{}).values()])
         label=f'Klatka {base+self.index:,} / {last:,}'
         self.pos.configure(text=label+f' | {self.positions[self.index]/max(1,self.total):.2%}')
     def show(self,i):
         if not self.frames:return
+        self.fine_rows=None; self.fine_offset=None
         self.index=max(0,min(i,len(self.frames)-1)); self.updating=True; self.slider.set(self.positions[self.index]); self.updating=False
-        self.update_frame_counter(); self.draw_markers()
+        self.update_frame_counter(); self.draw_markers(); self.render_rows(self.styled_frame(self.index))
+    def render_rows(self,rows):
         x=self.text.xview()[0]; yview=self.text.yview()[0]
         if self.reset_view: x=yview=0; self.reset_view=False
         self.text.configure(state='normal'); self.text.delete('1.0','end'); 
-        for y,row in enumerate(self.styled_frame(self.index)):
+        for y,row in enumerate(rows):
             if y:self.text.insert('end','\n')
             args=[]
             for text,style in row: args.extend((text,(self.tag(style),)))
@@ -1062,17 +1236,101 @@ class App:
         self.slider_pending=self.root.after(500,go)
     def request(self,kind,target):
         if self.busy or not self.frames:return
-        if kind=='byte':
-            if target<self.positions[0] or target>self.scanned:
-                if not self.activate_ready(target): self.seek_checkpoint(target)
+        if kind=='index' and getattr(self,'fine_offset',None) is not None:
+            kind,target='step',(self.fine_offset,target-self.index)
+        position=target if kind=='byte' else target[0] if kind=='step' else self.search_origin if kind=='search' else None
+        if position is not None:
+            if position<self.positions[0] or position>self.scanned:
+                if not self.activate_ready(position): self.seek_checkpoint(position)
         self.busy=True; self.cancel.clear(); self.job=(kind,target); self.search_cursor=self.index; self.inside=False
-        if kind=='search': self.inside=target[0] in self.frame(self.index).casefold()
         self.root.after(1,self.work)
+
+    def mark_searched(self,offset):
+        lo,hi=self.search_range
+        self.search_range=(min(lo,offset),max(hi,offset))
+
+    def search_details(self):
+        lo,hi=self.search_range; total=max(1,self.total)
+        return f'Zakres: {lo/total:.2%} - {hi/total:.2%} ({lo:,} - {hi:,} B); sprawdzono {self.search_count:,} klatek.'
+
+    def show_search_progress(self):
+        lo,hi=self.search_range; total=max(1,self.total)
+        self.pos.configure(text=f'Szukam: {lo/total:.1%} - {hi/total:.1%} | {self.search_count:,} kl.')
+        self.search_summary='Wyszukiwanie w toku. '+self.search_details()+f' Stan analizy: {self.scanned/total:.2%}.'
+        self.draw_markers()
+
+    def search_one(self,term,direction):
+        # Return (finished, matching frame). Continue across checkpoint
+        # boundaries when searching backwards, never claim an unscanned range.
+        if not self.search_initialized:
+            if self.scanned<self.search_origin and not self.eof:
+                self.advance(); return False,None
+            i=max(0,bisect.bisect_right(self.positions,self.search_origin)-1)
+            if self.search_fresh:
+                self.search_cursor=i-direction; self.inside=False
+            else:
+                self.search_cursor=i; self.inside=term in self.frame(i).casefold()
+                self.mark_searched(self.positions[i]); self.search_count+=1
+            self.search_initialized=True
+        if self.search_boundary is not None:
+            if self.scanned<self.search_boundary and not self.eof:
+                self.advance(); return False,None
+            # The checkpoint's own snapshot was already searched.
+            self.search_cursor=bisect.bisect_left(self.positions,self.search_boundary)
+            self.search_boundary=None
+        i=self.search_cursor+direction
+        if i<0:
+            if self.positions[0]>0:
+                self.search_boundary=self.positions[0]
+                self.seek_checkpoint(self.search_boundary-1)
+                return False,None
+            self.mark_searched(0); return True,None
+        if i>=len(self.frames):
+            if self.eof:
+                self.mark_searched(self.total); return True,None
+            self.advance(); return False,None
+        self.search_cursor=i; self.mark_searched(self.positions[i]); self.search_count+=1
+        match=term in self.frame(i).casefold()
+        if match and not self.inside:return True,i
+        if not match:self.inside=False
+        return False,None
+
+    def finish_search(self,result,cancelled):
+        if cancelled:summary='Przerwano wyszukiwanie. '
+        elif result is None:summary='Nie znaleziono '+('tekstu' if self.search_fresh else 'kolejnego wystapienia')+' w przeszukanym zakresie. '
+        else:summary='Znaleziono tekst. '
+        self.search_summary=summary+self.search_details()+' Wyszukiwanie dotyczy zapisanych stanow ekranu.'
+        self.status.set(self.search_summary)
+        if result is not None:self.show(result)
+        else:
+            # Keep the original display on no match/cancel, even if backward
+            # search has switched to a different cache segment. Do not make
+            # a cancelled search wait for another full emulation.
+            pos=self.search_origin; i=bisect.bisect_left(self.positions,pos)
+            if not self.search_origin_fine and i<len(self.positions) and self.positions[i]==pos:
+                self.show(i)
+            else:
+                self.fine_offset=pos; self.fine_rows=self.search_origin_rows
+                self.slider.set(pos); self.render_rows(self.fine_rows); self.update_frame_counter()
+        self.draw_markers()
+        if result is None and not cancelled:
+            messagebox.showinfo('Szukaj',self.search_summary,parent=self.root)
+        self.search_origin_rows=None
+
     def work(self):
-        import time
         deadline=time.monotonic()+0.025; kind,target=self.job; result=None; done=False
         try:
             while time.monotonic()<deadline and not self.cancel.is_set():
+                if kind=='step':
+                    offset,n=target
+                    if self.scanned<offset and not self.eof:self.advance(); continue
+                    i=max(0,bisect.bisect_right(self.positions,offset)-1)
+                    j=i+n+(1 if n<0 and self.positions[i]<offset else 0)
+                    if j<0 and self.positions[0]>0:
+                        boundary=self.positions[0]; remaining=-j
+                        self.seek_checkpoint(max(0,boundary-1)); kind,target='back',(boundary,remaining)
+                    else:kind,target='index',max(0,j)
+                    self.job=(kind,target); continue
                 if kind=='index':
                     if target<len(self.frames) or self.eof: result=min(target,len(self.frames)-1); done=True; break
                     self.advance()
@@ -1087,32 +1345,40 @@ class App:
                 elif kind=='byte':
                     if target<=self.scanned or self.eof: result=max(0,bisect.bisect_right(self.positions,target)-1); done=True; break
                     self.advance()
-                else:
-                    term,direction=target; i=self.search_cursor+direction
-                    if i<0 or (i>=len(self.frames) and self.eof): done=True; break
-                    if i>=len(self.frames): self.advance(); continue
-                    self.search_cursor=i; match=term in self.frame(i).casefold()
-                    if match and not self.inside: result=i; done=True; break
-                    if not match:self.inside=False
-            if self.cancel.is_set(): done=True; self.playing=False
+                elif kind=='search':
+                    done,result=self.search_one(*target)
+                    if done:break
+                else:raise ValueError('Unknown replay job')
+            cancelled=self.cancel.is_set()
+            if cancelled: done=True; self.playing=False
             if done:
                 self.busy=False
+                if kind=='search':
+                    self.finish_search(result,cancelled); return
                 if result is not None:self.show(result)
-                elif not self.cancel.is_set():self.show(self.index)
+                elif not cancelled:self.show(self.index)
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
-                self.status.set(('Przerwano. ' if self.cancel.is_set() else ('Nie znaleziono w aktualnym fragmencie; wczesniejszy fragment dostepny suwakiem. ' if self.positions[0]>0 else 'Nie znaleziono. ') if kind=='search' and result is None else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
+                self.status.set(('Przerwano. ' if cancelled else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
                 if self.playing:
                     if self.eof and self.index>=len(self.frames)-1:self.playing=False
                     else:self.root.after(1,self.tick)
             else:
-                self.status.set(f'Analiza na zadanie: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} klatek.'); self.root.after(1,self.work)
+                if kind=='search':self.show_search_progress()
+                else:self.status.set(f'Analiza na zadanie: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} klatek.')
+                self.root.after(1,self.work)
         except Exception as e:
-            self.busy=False; self.playing=False; messagebox.showerror('Blad',str(e))
+            self.busy=False; self.playing=False
+            if kind=='search':
+                self.search_summary='Blad wyszukiwania: '+str(e)+' '+self.search_details()
+                self.fine_offset=self.search_origin; self.fine_rows=self.search_origin_rows; self.search_origin_rows=None
+                self.slider.set(self.fine_offset); self.render_rows(self.fine_rows); self.update_frame_counter()
+            messagebox.showerror('Blad',str(e),parent=self.root)
     def jump(self,n):
         if not self.busy and self.frames:
             self.playing=False
-            if self.index+n<0 and self.positions[0]>0:
+            if self.fine_offset is not None:self.request('step',(self.fine_offset,n))
+            elif self.index+n<0 and self.positions[0]>0:
                 boundary=self.positions[0]; remaining=-(self.index+n); self.seek_checkpoint(max(0,boundary-1)); self.request('back', (boundary,remaining))
             else:self.request('index',max(0,self.index+n))
     def toggle(self):
@@ -1128,19 +1394,22 @@ class App:
                 self.root.after(max(1,int(1000*(max(1/speed,1/30)-elapsed))),self.tick); return
             count=max(1,int(elapsed*speed)); self.play_clock=now
             self.request('index',self.index+min(count, max(1,speed//5)))
-    def search(self,direction):
+    def search(self,direction,fresh=False):
         term=self.query.get().casefold()
         if self.busy or not self.frames or not term:return
-        self.playing=False
-        self.request('search',(term,direction))
+        self.playing=False; self.search_origin=self.visible_offset(); self.search_origin_fine=self.fine_offset is not None
+        self.search_origin_rows=self.fine_rows if self.search_origin_fine else self.styled_frame(self.index)
+        self.search_range=(self.search_origin,self.search_origin); self.search_count=0; self.search_fresh=fresh
+        self.search_initialized=False; self.search_boundary=None
+        self.request('search',(term,direction)); self.show_search_progress()
     def copy(self):
-        if self.frames:self.copy_text(self.frame(self.index))
+        if self.frames:self.copy_text(self.visible_text())
     def save(self):
         if not self.frames:return
         path=filedialog.asksaveasfilename(initialdir=os.getcwd(),defaultextension='.txt',filetypes=[('Tekst','*.txt')]);
         if path:
             try:
-                with open(path,'w',encoding='utf-8') as f:f.write(self.frame(self.index)+'\n')
+                with open(path,'w',encoding='utf-8') as f:f.write(self.visible_text()+'\n')
                 self.status.set('Zapisano ekran.')
             except OSError as e:messagebox.showerror('Blad',str(e))
 
