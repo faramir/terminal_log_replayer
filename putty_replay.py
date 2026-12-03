@@ -8,7 +8,7 @@ import hashlib
 import pickle
 import io
 from pathlib import Path
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 DATA_DIR = APP_DIR / "replay-data"
 CACHE_DIR = DATA_DIR / "checkpoints"
 from importlib.metadata import version
@@ -357,7 +357,7 @@ class App:
             args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'start':job[0],'end':job[1],'total':self.total,'base':str(base)}
             try:
                 with base.with_suffix('.err').open('wb') as err:
-                    self.parallel_running[job]=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'--segment-worker',json.dumps(args)],stdout=subprocess.DEVNULL,stderr=err)
+                    self.parallel_running[job]=subprocess.Popen(([sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, str(Path(__file__).resolve())]) + ['--segment-worker', json.dumps(args)],stdout=subprocess.DEVNULL,stderr=err)
             except OSError:self.parallel_failed.add(job)
         if not self.parallel_running and not pending and self.parallel_failed:
             # Keep completed ranges usable, but allow ordinary analysis again.
