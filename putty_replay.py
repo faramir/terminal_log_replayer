@@ -710,9 +710,35 @@ def worker_command(kind,args):
             [sys.executable,str(Path(__file__).resolve())])+[kind,json.dumps(args)]
 
 
+def schedule_segment_retry(app, job, now):
+    """Keep the failed interval visible until its next bounded retry starts."""
+    if not hasattr(app,'parallel_retry_counts'):app.parallel_retry_counts={}
+    if not hasattr(app,'parallel_retry_due'):app.parallel_retry_due={}
+    app.parallel_failed.add(job)
+    count=app.parallel_retry_counts.get(job,0)
+    if count<2:
+        app.parallel_retry_counts[job]=count+1
+        app.parallel_retry_due[job]=now+(1 if count==0 else 3)
+    else:
+        app.parallel_retry_due.pop(job,None)
+
+
+def retry_failed_segments(app, job=None):
+    """Reset retry budgets only for explicitly selected failed intervals."""
+    failed=getattr(app,'parallel_failed',set())
+    jobs=list(failed) if job is None else ([job] if job in failed else [])
+    if not hasattr(app,'parallel_retry_counts'):app.parallel_retry_counts={}
+    if not hasattr(app,'parallel_retry_due'):app.parallel_retry_due={}
+    now=time.monotonic()
+    for item in jobs:
+        app.parallel_retry_counts[item]=0
+        app.parallel_retry_due[item]=now
+    return len(jobs)
+
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v27'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v28'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -786,7 +812,8 @@ class App:
         em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
         em.add_command(label='Przeladuj z nowymi ustawieniami',command=self.reload,accelerator='Ctrl+R')
         em.add_checkbutton(label='Analiza w tle',variable=self.preload,command=self.toggle_background)
-        em.add_command(label='Wznow analize w tle',command=self.resume_background)
+        em.add_command(label='Wznow analize / ponow bledy',command=self.resume_background)
+        em.add_command(label='Ponow bledne fragmenty',command=self.retry_background)
         em.add_command(label='Wstrzymaj analize w tle',command=self.pause_background)
         em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
         em.add_command(label='Zarzadzaj cache...',command=self.manage_cache)
@@ -846,7 +873,7 @@ class App:
         folder=getattr(self,'parallel_folder',None)
         if folder:shutil.rmtree(folder,ignore_errors=True)
         self.parallel_folder=None; self.parallel_jobs=[]; self.parallel_ready={}; self.parallel_running={}; self.parallel_failed=set(); self.parallel_error=''; self.parallel_cache_bytes=0; self.last_cache_measure=-100
-        self.index_proc=None; self.index_done=False; self.index_error=''; self.index_progress={}; self.parallel_progress={}; self.last_parallel_poll=-100; self.index_started=0; self.worker_started={}; self.parallel_bases={}; self.parallel_failure_details={}
+        self.index_proc=None; self.index_done=False; self.index_error=''; self.index_progress={}; self.parallel_progress={}; self.last_parallel_poll=-100; self.index_started=0; self.worker_started={}; self.parallel_bases={}; self.parallel_failure_details={}; self.parallel_retry_counts={}; self.parallel_retry_due={}
 
     def parallel_pause(self):
         running=getattr(self,'parallel_running',{})
@@ -859,6 +886,10 @@ class App:
             if proc.poll() is None:
                 try:proc.wait(timeout=.25)
                 except subprocess.TimeoutExpired:proc.kill(); proc.wait()
+        # Pausing a retry is not another failure and must not consume its budget.
+        for job in running:
+            if job in getattr(self,'parallel_retry_counts',{}):
+                self.parallel_failed.add(job); self.parallel_retry_due[job]=time.monotonic()
         running.clear(); self.index_proc=None; self.parallel_progress={}; self.worker_started={}
 
     def parallel_plan(self):
@@ -923,12 +954,15 @@ class App:
                 if job[1]<self.total and not base.with_suffix('.end').is_file():raise ValueError('Missing end state')
                 self.parallel_ready[job]=(meta,cache,file_size)
                 self.parallel_failure_details.pop(job,None)
+                getattr(self,'parallel_retry_counts',{}).pop(job,None)
+                getattr(self,'parallel_retry_due',{}).pop(job,None)
+                if not self.parallel_failure_details and not self.parallel_failed:self.parallel_error=''
                 if self.frames:self.update_frame_counter()
             except (OSError,ValueError,KeyError) as e:
-                self.parallel_failed.add(job)
+                schedule_segment_retry(self,job,now)
                 try:detail=base.with_suffix('.err').read_text(encoding='utf-8',errors='replace')[-800:]
                 except OSError:detail=''
-                self.parallel_error=f'{job[0]}-{job[1]} B: {e}'+((' | '+(report.get('error') or detail)) if report.get('error') or detail else '')
+                self.parallel_error=f'{job[0]}-{job[1]} B: {e}'+((' | '+((report or {}).get('error') or detail)) if (report or {}).get('error') or detail else '')
                 self.parallel_failure_details[job]=self.parallel_error
                 # The rejection occurs in the parent, not the worker. Keep the
                 # diagnostic separate from stderr, and never write log contents.
@@ -939,10 +973,14 @@ class App:
         # The configured limit includes the indexer. A 2-process configuration
         # can index and render simultaneously; after indexing, both render.
         slots=max(0,int(self.workers.get())-len(self.parallel_running)-int(self.index_proc is not None))
-        pending=list(self.parallel_jobs)
+        # Retry the exact failed range, even if a new checkpoint now splits it.
+        retries=[j for j,t in getattr(self,'parallel_retry_due',{}).items()
+                 if t<=now and j in self.parallel_failed]
+        pending=list(self.parallel_jobs)+retries
         here=self.visible_offset() if self.frames else 0
-        pending.sort(key=lambda j: 0 if j[0]<=here<j[1] else min(abs(here-j[0]),abs(here-j[1])))
+        pending.sort(key=lambda j: (j not in retries, 0 if j[0]<=here<j[1] else min(abs(here-j[0]),abs(here-j[1]))))
         for job in pending[:slots]:
+            self.parallel_failed.discard(job); getattr(self,'parallel_retry_due',{}).pop(job,None)
             base=self.parallel_folder/f'{job[0]}-{job[1]}-{time.time_ns()}'
             self.parallel_bases[job]=base
             args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'start':job[0],'end':job[1],'total':self.total,'base':str(base),'anchor_folder':str(self.anchor_folder) if self.anchor_folder else None,'cp_pct':0,'cp_step':self.cp_step}
@@ -950,7 +988,9 @@ class App:
                 with base.with_suffix('.err').open('wb') as err:
                     self.parallel_running[job]=subprocess.Popen(worker_command('--segment-worker',args),stdout=subprocess.DEVNULL,stderr=err)
                 self.worker_started[job]=now
-            except OSError as e:self.parallel_failed.add(job); self.parallel_error=str(e)
+            except OSError as e:
+                self.parallel_error=f'{job[0]}-{job[1]} B: {e}'; self.parallel_failure_details[job]=self.parallel_error
+                schedule_segment_retry(self,job,now)
         self.draw_markers()
 
     def ensure_writable_cache(self):
@@ -987,8 +1027,12 @@ class App:
         try:
             terminal=self.prepare_ready(job)
             newcache=cache.open('rb')
-        except Exception:
-            self.parallel_ready.pop(job,None); self.parallel_failed.add(job); self.draw_markers(); return False
+        except Exception as e:
+            self.parallel_ready.pop(job,None)
+            self.parallel_error=f'{job[0]}-{job[1]} B: {e}'
+            if not hasattr(self,'parallel_failure_details'):self.parallel_failure_details={}
+            self.parallel_failure_details[job]=self.parallel_error
+            schedule_segment_retry(self,job,time.monotonic()); self.draw_markers(); return False
         self.cache.close(); self.cache=newcache; self.cache_shared=True; self.frames=list(meta['frames']); self.positions=[f[0] for f in self.frames]; self.frame_base=meta['base']; self.index=0
         self.finish_ready(job,terminal)
         return True
@@ -1069,6 +1113,9 @@ class App:
         if self.frames:
             a=left+span*self.positions[0]/self.total; b=left+span*min(self.scanned,self.total)/self.total
             c.create_rectangle(left,8,w-8,14,fill='#c5c5c5',outline=''); c.create_rectangle(a,8,b,14,fill='#839d85',outline='')
+        for start,end in getattr(self,'parallel_running',{}):
+            if (start,end) in getattr(self,'parallel_retry_counts',{}):
+                c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#efd7b0',outline='')
         for (start,end),progress in getattr(self,'parallel_progress',{}).items():
             stop=min(end,max(start,progress.get('offset',start)))
             if stop>start:c.create_rectangle(left+span*start/self.total,9,left+span*stop/self.total,13,fill='#d5ac70',outline='')
@@ -1133,16 +1180,23 @@ class App:
         return self.marker_menu(event,slider=True)
     def marker_menu(self,event,slider=False):
         self.cancel_marker_click(); self.hide_tip()
-        if self.busy or not self.path:return 'break'
+        if not self.path:return 'break'
         self.playing=False
         b=None if slider else self.nearest_marker(event)
         offset=b['offset'] if b else self.axis_offset(event)
         menu=tk.Menu(self.root,tearoff=False)
-        menu.add_command(label='Dodaj zakladke...',command=lambda:self.add_bookmark(offset))
+        clicked=self.axis_offset(event)
+        failed=next((j for j in sorted(getattr(self,'parallel_failed',set())) if j[0]<=clicked<j[1] or clicked==self.total==j[1]),None)
+        if failed:
+            menu.add_command(label='Ponow ten bledny fragment',command=lambda:self.retry_background(failed))
+            menu.add_command(label='Szczegoly bledu',command=lambda:messagebox.showinfo('Blad fragmentu',self.parallel_failure_details.get(failed,'Brak szczegolow.'),parent=self.root))
+        if getattr(self,'parallel_failed',set()):menu.add_command(label='Ponow wszystkie bledne fragmenty',command=self.retry_background)
+        if failed or getattr(self,'parallel_failed',set()):menu.add_separator()
+        menu.add_command(label='Dodaj zakladke...',command=lambda:self.add_bookmark(offset),state='disabled' if self.busy else 'normal')
         if b and not b.get('checkpoint'):
-            menu.add_command(label='Zmien nazwe...',command=lambda:self.edit_bookmark(b))
-            menu.add_command(label='Usun zakladke',command=lambda:self.edit_bookmark(b,delete=True))
-        menu.add_command(label='Przejdz tutaj',command=lambda:self.request('byte',offset))
+            menu.add_command(label='Zmien nazwe...',command=lambda:self.edit_bookmark(b),state='disabled' if self.busy else 'normal')
+            menu.add_command(label='Usun zakladke',command=lambda:self.edit_bookmark(b,delete=True),state='disabled' if self.busy else 'normal')
+        menu.add_command(label='Przejdz tutaj',command=lambda:self.request('byte',offset),state='disabled' if self.busy else 'normal')
         try:menu.tk_popup(event.x_root,event.y_root)
         finally:menu.grab_release()
         return 'break'
@@ -1179,13 +1233,19 @@ class App:
                 except OSError:pass
             self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
         except OSError:pass
+    def retry_background(self,job=None):
+        count=retry_failed_segments(self,job)
+        if not count:
+            self.status.set('Brak blednych fragmentow do ponowienia.'); return
+        self.preload.set(True); self.preload_paused=False; self.last_parallel_poll=-100
+        self.status.set(f'Zakolejkowano ponownie {count} blednych fragmentow.')
+        self.draw_markers(); self.update_background_label()
     def resume_background(self):
         self.preload.set(True); self.preload_paused=False
-        # Retry failed tasks only on explicit request; retain successful caches.
-        if getattr(self,'parallel_failed',None):self.parallel_failed.clear()
-        if hasattr(self,'parallel_failure_details'):self.parallel_failure_details.clear()
-        self.parallel_error=''; self.index_error=''; self.last_parallel_poll=-100
-        self.status.set('Wznowiono analize w tle.')
+        count=retry_failed_segments(self)
+        self.index_error=''; self.last_parallel_poll=-100
+        if not getattr(self,'parallel_failure_details',{}):self.parallel_error=''
+        self.status.set(f'Wznowiono analize; ponowienie {count} blednych fragmentow.' if count else 'Wznowiono analize w tle.')
     def pause_background(self):
         self.preload_paused=True; self.parallel_pause(); self.status.set('Wstrzymano analize w tle.')
     def toggle_background(self):
@@ -1599,7 +1659,7 @@ class App:
         if getattr(self,"tokens",None) is not None:self.tokens.close()
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v27')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v28')
         self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None; self.last_fast_hit=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
@@ -1810,11 +1870,15 @@ class App:
         ready=self.ready_bytes(); lines=[f'Gotowy cache: {ready:,} / {self.total:,} B ({ready/total:.1%})',
             f'Indeks checkpointow: {indexed:,} / {self.total:,} B ({indexed/total:.1%}) | {len(getattr(self,"checkpoint_offsets",[]))} punktow',
             f'Procesy: {running+index}/{self.workers.get()} (indeks {index}, klatki {running}) | gotowe zakresy: {len(getattr(self,"parallel_ready",{}))} | bledy: {len(getattr(self,"parallel_failed",{}))}']
+        retries=getattr(self,'parallel_retry_counts',{}); due=getattr(self,'parallel_retry_due',{})
+        if retries:lines.append(f'Ponowienia: {len(due)} oczekuje; limit 2 automatyczne proby na fragment.')
         if report.get('rate') is not None:lines.append(f'Indeks: {report["rate"]/1048576:.2f} MiB/s | ostatni raport {max(0,time.time()-report.get("time",time.time())):.1f} s temu')
         for (start,end),r in sorted(getattr(self,'parallel_progress',{}).items()):
             off=r.get('offset',start); lines.append(f'Klatki {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {r.get("rate",0)/1048576:.2f} MiB/s | raport {max(0,time.time()-r.get("time",time.time())):.1f} s temu')
         for (start,end),detail in sorted(getattr(self,'parallel_failure_details',{}).items()):
-            lines.append(f'Blad zakresu {start/total:.1%}-{end/total:.1%}: {detail}')
+            job=(start,end); attempt=retries.get(job,0)
+            state=(f'ponowienie automatyczne {attempt}/2' if attempt else 'ponowienie reczne') if job in due or job in getattr(self,'parallel_running',{}) else 'wymaga recznego ponowienia'
+            lines.append(f'Blad zakresu {start/total:.1%}-{end/total:.1%} ({state}): {detail}')
         return '\n'.join(lines)
 
     def update_background_label(self):
@@ -1823,7 +1887,9 @@ class App:
         running=len(getattr(self,'parallel_running',{}))+int(getattr(self,'index_proc',None) is not None)
         if not self.preload.get():label='Tlo: wyl.'
         elif self.preload_paused:label='Tlo: pauza'
-        elif getattr(self,'index_error','') or getattr(self,'parallel_failed',set()):label=f'Tlo: blad | gotowe {ready:.0%}'
+        elif getattr(self,'index_error',''):label=f'Tlo: blad indeksu | gotowe {ready:.0%}'
+        elif getattr(self,'parallel_failed',set())-set(getattr(self,'parallel_retry_due',{})):label=f'Tlo: blad | gotowe {ready:.0%}'
+        elif getattr(self,'parallel_retry_due',{}) or any(j in getattr(self,'parallel_retry_counts',{}) for j in getattr(self,'parallel_running',{})):label=f'Tlo: ponawianie | gotowe {ready:.0%}'
         elif ready>=1:label='Tlo: gotowe 100%'
         elif not int(self.workers.get()):label=f'Tlo: {ready:.1%}'
         else:
