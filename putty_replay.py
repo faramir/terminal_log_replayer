@@ -297,7 +297,7 @@ class App:
                 deadline=time.monotonic()+0.012
                 while not self.eof and time.monotonic()<deadline:
                     self.advance()
-                self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,} | {self.positions[self.index]/max(1,self.total):.2%}')
+                self.update_frame_counter()
                 self.status.set(f'Analiza w tle: {self.scanned/max(1,self.total):.1%}' if not self.eof else 'Analiza zakonczona.')
         except Exception as e:
             self.preload_paused=True; self.status.set('Analiza w tle: '+str(e))
@@ -603,11 +603,11 @@ class App:
         self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v17')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v18')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.total=os.path.getsize(path)
-        self.frames=[]; self.positions=[]; self.index=0; self.scanned=0; self.eof=False; self.prev=None
+        self.frames=[]; self.positions=[]; self.frame_base=1; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
         self.block_size=int(self.batch.get()); self.cp_init(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
         self.status.set('Log otwarty. Analiza na zadanie.'); self.resume_view=rec.get('view') if resume else None
@@ -707,7 +707,7 @@ class App:
         self.cp_next=(self.scanned//interval+1)*interval
         try:
             state=freeze_state(self.screen.__dict__)
-            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8),protocol=4),3)
+            data=zlib.compress(pickle.dumps((state,self.decoder.getstate(),self.stream.use_utf8, None if self.frame_base is None else self.frame_base+len(self.frames)-1),protocol=4),3)
             self.cp_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
             meta=self.cp_dir/'owner.json'; mt=meta.with_suffix(f'.{os.getpid()}.tmp'); mt.write_text(json.dumps({'path':self.path,'params':self.active_params},ensure_ascii=False),encoding='utf-8'); os.replace(mt,meta)
             path=self.cp_dir/(str(self.scanned)+'.cp'); tmp=path.with_suffix(f'.{os.getpid()}.tmp'); tmp.write_bytes(data); os.replace(tmp,path)
@@ -726,8 +726,9 @@ class App:
         for offset,path in choices:
             if target>=self.scanned and offset<=self.scanned:break
             try:
-                state,decoder,utf8=CheckpointReader(io.BytesIO(zlib.decompress(path.read_bytes()))).load()
-                restored=(thaw_state(state,self.screen.columns,self.screen.lines),decoder,utf8); start=offset; break
+                payload=CheckpointReader(io.BytesIO(zlib.decompress(path.read_bytes()))).load()
+                state,decoder,utf8=payload[:3]
+                restored=(thaw_state(state,self.screen.columns,self.screen.lines),decoder,utf8,payload[3] if len(payload)>3 else None); start=offset; break
             except Exception:continue
         if restored is None and target>=self.positions[0]:return
         c,r=int(self.active_params['cols']),int(self.active_params['rows']); self.screen=Terminal(c,r); self.filter=Filter(); self.decoder=codecs.getincrementaldecoder(self.active_params['enc'])(errors='replace')
@@ -735,6 +736,7 @@ class App:
             self.screen.__dict__.update(restored[0]); self.decoder.setstate(restored[1])
         self.stream=pyte.Stream(self.screen); self.stream.use_utf8=restored[2] if restored else not self.active_params['graphics']
         self.source.seek(start); self.tokens=self.token_stream(); self.scanned=start; self.eof=False; self.cp_next=(start//max(1,self.total*max(1,pct)//100)+1)*max(1,self.total*max(1,pct)//100); self.last_vim_frame=start
+        self.frame_base=restored[3] if restored else 1
         self.cache.close(); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.frames=[]; self.positions=[]; self.prev=None; self.index=0
         self.lines_cache=[row_data(self.screen.buffer[y],c) for y in range(r)]; self.first_render=True; self.append_frame(start,self.lines_cache)
 
@@ -755,7 +757,6 @@ class App:
         try: pos,token=next(self.tokens)
         except StopIteration: self.eof=True; self.scanned=self.total; return False
         self.scanned=pos; self.stream.feed(token)
-        self.maybe_checkpoint()
         if self.active_params.get('vim') and self.screen.main_state is not None and getattr(self.screen.cursor,'hidden',False) and pos<self.total:
             # Keep dirty rows until a visible cursor or a bounded fallback.
             if pos-getattr(self,'last_vim_frame',0)<65536:return True
@@ -773,6 +774,7 @@ class App:
             current=self.lines_cache
             if current!=self.prev: self.append_frame(pos,current)
             self.screen.dirty.clear(); self.first_render=False
+        self.maybe_checkpoint()
         return True
     def poll(self):
         self.update_cache_label(); self.play_button.configure(image=self.icons['pause' if self.playing else 'play']); self.root.after(150,self.poll)
@@ -790,10 +792,17 @@ class App:
                 font=tkfont.Font(font=self.text['font']); font.configure(weight='bold' if bold else 'normal',slant='italic' if italic else 'roman',underline=underline,overstrike=strike); self.fonts[key]=font
             name='style'+str(len(self.tags)); self.text.tag_configure(name,foreground=fg,background=bg,font=self.fonts[key]); self.tags[style]=name
         return self.tags[style]
+    def update_frame_counter(self):
+        base=getattr(self,'frame_base',None)
+        if base is None:
+            label=f'Klatka lokalna {self.index+1:,} / {len(self.frames):,}'
+        else:
+            label=f'Klatka {base+self.index:,} / {base+len(self.frames)-1:,}'
+        self.pos.configure(text=label+f' | {self.positions[self.index]/max(1,self.total):.2%}')
     def show(self,i):
         if not self.frames:return
         self.index=max(0,min(i,len(self.frames)-1)); self.updating=True; self.slider.set(self.positions[self.index]); self.updating=False
-        self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,} | {self.positions[self.index]/max(1,self.total):.2%}'); self.draw_markers()
+        self.update_frame_counter(); self.draw_markers()
         x=self.text.xview()[0]; yview=self.text.yview()[0]
         if self.reset_view: x=yview=0; self.reset_view=False
         self.text.configure(state='normal'); self.text.delete('1.0','end'); 
