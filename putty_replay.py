@@ -192,9 +192,40 @@ def detect_geometry(data):
     cols = width if count >= 2 and width >= max_col else None
     return cols, rows
 
+# Verify actual glyph advances: Tk can silently substitute a proportional font.
+FONT_SAMPLE = "".join(chr(n) for n in range(32, 127))
+
+def cell_width(font):
+    widths = {font.measure(ch) for ch in FONT_SAMPLE}
+    return next(iter(widths)) if len(widths) == 1 and min(widths) > 0 else None
+
+def terminal_font(root, size=10, preferred=None):
+    installed = {name.casefold(): name for name in tkfont.families(root)}
+    fixed = tkfont.nametofont('TkFixedFont', root=root).actual('family')
+    if sys.platform == 'win32':
+        candidates = ['Consolas', 'Cascadia Mono', 'Lucida Console', 'Courier New', fixed, 'DejaVu Sans Mono', 'Liberation Mono']
+    else:
+        candidates = ['DejaVu Sans Mono', 'Liberation Mono', 'Noto Sans Mono', fixed, 'Courier New', 'Consolas']
+    if preferred: candidates.insert(0, preferred)
+    candidates.extend(installed.values())
+    seen = set()
+    for name in candidates:
+        key = name.casefold()
+        if key in seen or key not in installed: continue
+        seen.add(key)
+        font = tkfont.Font(root=root, family=installed[key], size=size, weight='normal', slant='roman')
+        if cell_width(font) is not None: return font
+    raise RuntimeError('No fixed-width terminal font available. Install a monospace font.')
+
+def configure_cell_style(font, base, bold, italic, underline, strike):
+    font.configure(family=base.actual('family'), size=base.cget('size'), weight='bold' if bold else 'normal', slant='italic' if italic else 'roman', underline=underline, overstrike=strike)
+    # Some font families substitute a different face for bold/italic.
+    if cell_width(font) != cell_width(base):
+        font.configure(weight='normal', slant='roman')
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v20'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v21'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -207,14 +238,14 @@ class App:
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         style=ttk.Style(root)
         style.theme_use('clam')
-        style.configure('.', font=('DejaVu Sans',10), background='#e5e5e5', foreground='#292929')
+        style.configure('.', font=(tkfont.nametofont('TkDefaultFont',root=root).actual('family'),10), background='#e5e5e5', foreground='#292929')
         style.configure('TButton', padding=(6,3), relief='raised')
         style.map('TButton', background=[('active','#d5e0ed'),('pressed','#c2d1e2')])
         style.configure('Accent.TButton', background='#505c68', foreground='white')
         style.map('Accent.TButton', background=[('active','#244b83'),('pressed','#1c3c6b')])
         style.configure('TScale', background='#e5e5e5', troughcolor='#bcbcbc')
         root.configure(background='#e5e5e5')
-        root.option_add('*Menu.font', ('DejaVu Sans',10))
+        root.option_add('*Menu.font', (tkfont.nametofont('TkDefaultFont',root=root).actual('family'),10))
         self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
         self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
         self.query=tk.StringVar(); self.geometry_label=tk.StringVar(value='237 x 64')
@@ -229,7 +260,7 @@ class App:
         self.pos=ttk.Label(controls,text='Klatka: 0 / 0'); self.pos.pack(side='left',padx=12)
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
-        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font=('DejaVu Sans Mono',10),background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=tkfont.Font(font=self.text['font']); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
+        pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font='TkFixedFont',background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=terminal_font(root,10); self.text.configure(font=self.base_font); self.font_size=10; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); root.after(80,self.poll)
         self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.workers=tk.StringVar(value='2'); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
         self.restore_preferences(); self.apply_theme()
@@ -686,7 +717,10 @@ class App:
     def zoom(self, delta):
         self.font_size=max(6,min(30,self.font_size+delta))
         self.base_font.configure(size=self.font_size)
-        for font in self.fonts.values(): font.configure(size=self.font_size)
+        if cell_width(self.base_font) is None:
+            replacement=terminal_font(self.root,self.font_size)
+            self.base_font.configure(family=replacement.actual('family'))
+        for key,font in self.fonts.items(): configure_cell_style(font,self.base_font,*key)
     def key_jump(self,event,n):
         if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Listbox,ttk.Scale)):return
         self.jump(n); return 'break'
@@ -731,7 +765,7 @@ class App:
         self.parallel_reset(); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v20')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v21')
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.total=os.path.getsize(path)
@@ -926,7 +960,7 @@ class App:
             fg,bg=self.style_colors(style)
             key=(bold,italic,underline,strike)
             if key not in self.fonts:
-                font=tkfont.Font(font=self.text['font']); font.configure(weight='bold' if bold else 'normal',slant='italic' if italic else 'roman',underline=underline,overstrike=strike); self.fonts[key]=font
+                font=tkfont.Font(root=self.root,font=self.base_font); configure_cell_style(font,self.base_font,*key); self.fonts[key]=font
             name='style'+str(len(self.tags)); self.text.tag_configure(name,foreground=fg,background=bg,font=self.fonts[key]); self.tags[style]=name
         return self.tags[style]
     def update_frame_counter(self):
