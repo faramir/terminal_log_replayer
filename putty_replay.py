@@ -25,21 +25,40 @@ TOKENS = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|
 # Strip terminal queries and string controls that pyte does not fully support.
 # Retain partial sequences across input blocks.
 class Filter:
-    pattern = re.compile(r'\x1b(?:P|\^|_).*?\x1b\\|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]', re.S)
-    def __init__(self): self.pending = ''
+    # Streaming control-string filter. Never retain arbitrary malformed input.
+    def __init__(self):
+        self.state = 'text'
+        self.pending = ''
     def feed(self, text, final=False):
-        text=self.pending+text; self.pending=''; out=[]; pos=0
-        while True:
-            i=text.find('\x1b',pos)
-            if i<0: out.append(text[pos:]); break
-            out.append(text[pos:i]); m=self.pattern.match(text,i)
-            if not m:
-                if not final: self.pending=text[i:]
-                break
-            token=m.group(); pos=m.end()
-            if token.startswith(('\x1bP','\x1b^','\x1b_','\x1b]')): continue
-            if token.startswith('\x1b[') and (token.endswith(('t','n','c')) or token.startswith(('\x1b[>','\x1b[0%'))): continue
-            out.append(token)
+        out = []
+        for ch in text:
+            if self.state == 'text':
+                if ch == '\x1b': self.state = 'esc'; self.pending = ch
+                else: out.append(ch)
+            elif self.state in ('string', 'string_esc'):
+                if ch in ('\x07', '\x18', '\x1a', '\x9c') or (self.state == 'string_esc' and ch == '\\'):
+                    self.state = 'text'
+                else: self.state = 'string_esc' if ch == '\x1b' else 'string'
+            elif ch == '\x1b':
+                self.pending = ch; self.state = 'esc'
+            elif ch in ('\x18', '\x1a'):
+                self.pending = ''; self.state = 'text'
+            elif self.state == 'esc' and ch in ']P^_X':
+                self.pending = ''; self.state = 'string'
+            elif self.state == 'esc' and ch == '[':
+                self.pending += ch; self.state = 'csi'
+            elif ' ' <= ch <= '/' or (self.state == 'csi' and '0' <= ch <= '?'):
+                self.pending += ch
+                if len(self.pending) > 1024: self.pending = ''; self.state = 'text'
+            elif ('@' <= ch <= '~' if self.state == 'csi' else '0' <= ch <= '~'):
+                token = self.pending + ch
+                if self.state != 'csi' or not (ch in 'tnc' or token.startswith(('\x1b[>', '\x1b[0%'))): out.append(token)
+                self.pending = ''; self.state = 'text'
+            elif ord(ch) < 32:
+                out.append(ch)
+            else:
+                self.pending = ''; self.state = 'text'; out.append(ch)
+        if final: self.pending = ''; self.state = 'text'
         return ''.join(out)
 
 class Terminal(pyte.Screen):
@@ -90,7 +109,7 @@ def detect_geometry(data):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v6'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v7'); root.geometry('1100x750')
         self.frames = []; self.cache = None; self.source = None; self.eof = True; self.total = 0; self.scanned = 0; self.index = 0; self.playing = False; self.busy = False; self.q = queue.Queue(); self.cancel = threading.Event()
         top = ttk.Frame(root, padding=8); top.pack(fill='x')
         ttk.Button(top, text='Otworz log', command=self.open).pack(side='left')
@@ -102,7 +121,7 @@ class App:
         for label, action in [('<< 100',lambda:self.jump(-100)),('< 1',lambda:self.jump(-1)),('Play / Pause',self.toggle),('1 >',lambda:self.jump(1)),('100 >>',lambda:self.jump(100))]:
             ttk.Button(controls,text=label,command=action).pack(side='left',padx=2)
         self.speed=tk.StringVar(value='100'); ttk.Label(controls,text='Klatki/s').pack(side='left',padx=5); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000'],width=5,state='readonly').pack(side='left')
-        self.batch=tk.StringVar(value='1024'); self.graphics=tk.BooleanVar(value=True)
+        self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
         ttk.Label(controls,text='B/klatke').pack(side='left',padx=4); ttk.Combobox(controls,textvariable=self.batch,values=['32','64','128','256','512','1024','4096','16384','65536'],width=5,state='readonly').pack(side='left')
         ttk.Checkbutton(top,text='DEC graphics',variable=self.graphics).pack(side='left',padx=5)
         ttk.Checkbutton(controls,text='Auto rozmiar',variable=self.auto_geometry).pack(side='left',padx=5)
@@ -191,7 +210,7 @@ class App:
     def show(self,i):
         if not self.frames:return
         self.index=max(0,min(i,len(self.frames)-1)); self.updating=True; self.slider.set(self.positions[self.index]); self.updating=False
-        self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,} | {self.positions[self.index]/max(1,self.total):.1%} logu')
+        self.pos.configure(text=f'Klatka {self.index+1:,} / {len(self.frames):,}'+(' (koniec)' if self.eof else ' (cache)')+f' | {self.positions[self.index]/max(1,self.total):.1%} logu')
         x=self.text.xview()[0]; yview=self.text.yview()[0]
         if self.reset_view: x=yview=0; self.reset_view=False
         self.text.configure(state='normal'); self.text.delete('1.0','end'); 
