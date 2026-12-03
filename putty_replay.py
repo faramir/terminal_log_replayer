@@ -27,6 +27,200 @@ import mmap
 from collections import Counter
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
+# Byte-oriented search avoids emulating or loading the entire raw log into RAM.
+# Strip ESC-based controls, retaining CR/LF/TAB. This is not a terminal emulator.
+SEARCH_CONTROL = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P^_X]|[ -/]*[0-~])?|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+SEARCH_STRING_END = re.compile(rb'\x1b\\|[\x07\x18\x1a]')
+SEARCH_CHUNK = 1024*1024
+
+
+def search_text_runs(data,start=0,limit=None):
+    """Yield retained raw byte ranges; start must be outside an escape sequence."""
+    size=len(data); limit=size if limit is None else min(size,limit)
+    pos=start
+    while pos<limit:
+        hit=SEARCH_CONTROL.search(data,pos,limit)
+        if hit is None:
+            yield pos,limit; break
+        a,b=hit.span()
+        if a>pos:yield pos,a
+        # A clipped CSI at the requested limit does not affect the count of
+        # retained bytes before that limit. Parse the full token when needed.
+        if data[a:a+1]==b'\x1b':
+            if limit<size:
+                token=SEARCH_CONTROL.match(data,a)
+                b=token.end()
+            if data[a:a+2] in (b'\x1b]',b'\x1bP',b'\x1b^',b'\x1b_',b'\x1bX'):
+                end=SEARCH_STRING_END.search(data,a+2)
+                b=end.end() if end is not None else size
+        pos=b
+
+
+class SearchMap:
+    """Sparse raw/clean offsets at safe boundaries, not one entry per escape."""
+    def __init__(self,points=None):
+        self.points=points if points is not None else [(0,0)]
+        self.raw=[p[0] for p in self.points]; self.clean=[p[1] for p in self.points]
+    def to_clean(self,data,offset):
+        offset=max(0,min(len(data),offset)); i=bisect.bisect_right(self.raw,offset)-1
+        return self.clean[i]+sum(b-a for a,b in search_text_runs(data,self.raw[i],offset))
+    def to_raw(self,data,offset,end=False):
+        offset=max(0,min(self.clean[-1],offset))
+        if end and offset>0:
+            i=bisect.bisect_left(self.clean,offset)-1
+        else:
+            i=bisect.bisect_right(self.clean,offset)-1
+        i=max(0,i); count=self.clean[i]
+        limit=self.raw[i+1] if i+1<len(self.raw) else len(data)
+        for a,b in search_text_runs(data,self.raw[i],limit):
+            n=b-a
+            if end and count<offset<=count+n:return a+offset-count
+            if not end and count<=offset<count+n:return a+offset-count
+            count+=n
+        return len(data)
+
+
+def strip_search_stream(data,out,progress):
+    points=[(0,0)]; clean=0; last=0
+    for a,b in search_text_runs(data):
+        # Bound both the copy allocation and the size of the offset index.
+        if a-last>=SEARCH_CHUNK:
+            points.append((a,clean)); last=a; progress(a)
+        for i in range(a,b,SEARCH_CHUNK):
+            j=min(i+SEARCH_CHUNK,b); out.write(data[i:j]); clean+=j-i
+            if j-last>=SEARCH_CHUNK:
+                points.append((j,clean)); last=j; progress(j)
+    if points[-1]!=(len(data),clean):points.append((len(data),clean))
+    progress(len(data)); out.flush()
+    return SearchMap(points)
+
+
+def compile_search(term,regex,case_sensitive,encoding=None):
+    if encoding is not None:
+        # PuTTY's ESC controls are ASCII bytes. Do not silently misinterpret
+        # encodings such as UTF-16 in byte mode.
+        if codecs.lookup(encoding).name=='utf-8-sig':encoding='utf-8'
+        if '\x1b[A'.encode(encoding)!=b'\x1b[A':
+            raise ValueError('Fast search requires an ASCII-compatible encoding. Use screen search.')
+        term=term.encode(encoding)
+    return re.compile(term if regex else re.escape(term),0 if case_sensitive else re.IGNORECASE)
+
+
+def literal_search(data,needle,boundary,direction,case_sensitive,progress):
+    """Bounded allocations, real progress and correct chunk overlap."""
+    size=len(data); boundary=max(0,min(size,boundary)); n=len(needle)
+    if not n:return None
+    if not case_sensitive:needle=needle.lower()
+    def find(lo,hi,reverse=False):
+        if case_sensitive:return data.rfind(needle,lo,hi) if reverse else data.find(needle,lo,hi)
+        chunk=data[lo:hi].lower(); i=chunk.rfind(needle) if reverse else chunk.find(needle)
+        return -1 if i<0 else lo+i
+    if direction>0:
+        for lo in range(boundary,size,SEARCH_CHUNK):
+            hi=min(size,lo+SEARCH_CHUNK+n-1); i=find(lo,hi)
+            if i>=0:progress(i+n); return i,i+n
+            progress(min(size,lo+SEARCH_CHUNK))
+        progress(size); return None
+    last=boundary-n
+    while last>=0:
+        lo=max(0,last-SEARCH_CHUNK+1); i=find(lo,last+n,True)
+        if i>=0:progress(i); return i,i+n
+        progress(lo); last=lo-1
+    progress(0); return None
+
+
+def scan_search(data,pattern,boundary,direction,progress,literal=None,case_sensitive=True):
+    size=len(data); boundary=max(0,min(size,boundary))
+    if literal is not None:return literal_search(data,literal,boundary,direction,case_sensitive,progress)
+    # Arbitrary regexes may span the entire log. Use the complete mapping,
+    # not fixed windows. Python re cannot expose intermediate scan offsets.
+    if direction>0:
+        match=pattern.search(data,boundary); progress(match.end() if match else size)
+        return match.span() if match else None
+    last=None; report=0
+    for match in pattern.finditer(data):
+        if match.start()>=boundary or match.end()>boundary:break
+        last=match.span()
+        if match.end()-report>=SEARCH_CHUNK:progress(match.end()); report=match.end()
+    progress(boundary)
+    return last
+
+
+def fast_search_worker(args):
+    folder=Path(args['folder']); last_report=0
+    def publish(payload):
+        temp=folder/'status.tmp'; temp.write_text(json.dumps(payload),encoding='utf-8')
+        for attempt in range(10):
+            try:os.replace(temp,folder/'status.json'); break
+            except PermissionError:
+                if attempt==9:raise
+                time.sleep(.01)
+    def progress(phase,offset):
+        nonlocal last_report
+        now=time.monotonic()
+        if now-last_report>=.15:
+            publish({'phase':phase,'offset':offset}); last_report=now
+    try:
+        path=args['path']; st=os.stat(path)
+        if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed before search')
+        encoding=args['encoding']
+        if codecs.lookup(encoding).name=='utf-8-sig':encoding='utf-8'
+        pattern=compile_search(args['term'],args['regex'],args['case'],encoding)
+        literal=None if args['regex'] else args['term'].encode(encoding)
+        boundary=args['boundary']; direction=args['direction']; mode=args['mode']; span=None
+        # Backward regex finds the last non-overlapping match in the prefix;
+        # literal backward search starts at the boundary and moves left.
+        prefix=args['regex'] and direction<0
+        initial=0 if prefix else boundary
+        with open(path,'rb') as f:
+            if st.st_size:
+                with mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+                    if mode=='raw':
+                        publish({'phase':'scan','offset':initial})
+                        span=scan_search(data,pattern,boundary,direction,lambda x:progress('scan',x),literal,args['case'])
+                    else:
+                        # Reuse the cleaned stream only while this log is open.
+                        # Publish the small sparse index last, so cancellation
+                        # during stripping never leaves a usable partial index.
+                        plain=Path(args['plain_folder']); clean_file=plain/'plain.bin'; index_file=plain/'plain.json'
+                        mapping=None
+                        try:
+                            meta=json.loads(index_file.read_text(encoding='utf-8'))
+                            if meta['signature']==args['signature'] and meta['path']==path and clean_file.stat().st_size==meta['points'][-1][1]:
+                                mapping=SearchMap(meta['points'])
+                        except (OSError,ValueError,KeyError,IndexError,TypeError):pass
+                        if mapping is None:
+                            publish({'phase':'strip','offset':0})
+                            index_file.unlink(missing_ok=True)
+                            with open(clean_file,'wb') as out:mapping=strip_search_stream(data,out,lambda x:progress('strip',x))
+                            st2=os.stat(path)
+                            if [st2.st_size,st2.st_mtime_ns]!=args['signature']:raise ValueError('Log changed during stripping')
+                            tmp=plain/'index.tmp'; tmp.write_text(json.dumps({'signature':args['signature'],'path':path,'points':mapping.points}),encoding='utf-8'); os.replace(tmp,index_file)
+                        clean_boundary=mapping.to_clean(data,boundary)
+                        publish({'phase':'scan','offset':initial})
+                        def report(x):
+                            raw=mapping.to_raw(data,x,end=direction>0 or prefix)
+                            progress('scan',max(boundary,raw) if direction>0 else min(boundary,raw))
+                        with open(clean_file,'rb') as out:
+                            if mapping.clean[-1]:
+                                with mmap.mmap(out.fileno(),0,access=mmap.ACCESS_READ) as clean:
+                                    span=scan_search(clean,pattern,clean_boundary,direction,report,literal,args['case'])
+                            else:span=scan_search(b'',pattern,0,direction,lambda x:None,literal,args['case'])
+                        if span is not None:
+                            a,b=span; start=mapping.to_raw(data,a); end=mapping.to_raw(data,b,True) if b>a else start; span=(start,max(start,end))
+                            if direction>0 and span[0]<boundary or direction<0 and (span[0]>=boundary or span[1]>boundary):span=None
+            else:span=scan_search(b'',pattern,0,direction,lambda x:None,literal,args['case'])
+        st=os.stat(path)
+        if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed during search')
+        checked=(boundary,span[1] if span else st.st_size) if direction>0 else ((0 if prefix or span is None else span[0]),boundary)
+        publish({'done':True,'span':span,'range':checked})
+    except Exception as exc:
+        publish({'done':True,'error':str(exc)})
+
+# A fast-search child needs neither a GUI nor a terminal emulator.
+if __name__=='__main__' and len(sys.argv)>2 and sys.argv[1]=='--search-worker':
+    fast_search_worker(json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))); sys.exit(0)
+
 try:
     import pyte
 except ImportError:
@@ -339,9 +533,10 @@ class FineReplay:
     def rows(self):
         return [row_data(self.screen.buffer[y],self.screen.columns) for y in range(self.screen.lines)]
 
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v23'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v24'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -365,7 +560,7 @@ class App:
         self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
         self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
         self.fine_step=tk.StringVar(value='16'); self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None
-        self.query=tk.StringVar(); self.geometry_label=tk.StringVar(value='237 x 64')
+        self.query=tk.StringVar(); self.search_mode=tk.StringVar(value='raw'); self.search_regex=tk.BooleanVar(value=False); self.search_case=tk.BooleanVar(value=False); self.fast_proc=None; self.fast_folder=None; self.plain_folder=None; self.last_fast_hit=None; self.geometry_label=tk.StringVar(value='237 x 64')
         controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
         self.icons={name:self.transport_icon(name) for name in ('rewind','prev','play','pause','next','forward','stop','info')}
         for name, action, hint in [('rewind',lambda:self.jump(-100),'Cofnij 100 klatek'),('prev',lambda:self.jump(-1),'Cofnij 1 klatke'),('play',self.toggle,'Odtwarzaj / pauza'),('next',lambda:self.jump(1),'Dalej 1 klatka'),('forward',lambda:self.jump(100),'Dalej 100 klatek'),('stop',self.stop,'Stop / przerwij analize')]:
@@ -721,6 +916,10 @@ class App:
                 self.draw_markers()
             temporary=self.frames[-1][1]+self.frames[-1][2] if self.frames and not getattr(self,'cache_shared',False) else 0
             temporary+=getattr(self,'parallel_cache_bytes',0)
+            plain=getattr(self,'plain_folder',None)
+            if plain is not None:
+                try:temporary+=(plain/'plain.bin').stat().st_size
+                except OSError:pass
             self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
         except OSError:pass
     def stop(self):
@@ -728,12 +927,100 @@ class App:
     def find_dialog(self):
         if self.busy or not self.frames:return
         self.playing=False
-        term=simpledialog.askstring('Szukaj tekstu','Tekst:',initialvalue=self.query.get(),parent=self.root)
-        if term is not None:
-            self.query.set(term)
-            if term:self.search(1,fresh=True)
-            elif self.fine_rows is not None:self.render_rows(self.fine_rows)
-            else:self.show(self.index)
+        win=tk.Toplevel(self.root); win.title('Szukaj tekstu'); win.transient(self.root); win.grab_set()
+        body=ttk.Frame(win,padding=14); body.pack(fill='both',expand=True)
+        term=tk.StringVar(value=self.query.get()); mode=tk.StringVar(value=self.search_mode.get()); regex=tk.BooleanVar(value=self.search_regex.get()); case=tk.BooleanVar(value=self.search_case.get())
+        entry=ttk.Entry(body,textvariable=term,width=58); entry.pack(fill='x',pady=(0,8)); entry.focus_set(); entry.selection_range(0,'end')
+        for value,label in [('raw','Surowy log (najszybszy)'),('plain','Log bez sekwencji ANSI (bez emulacji)'),('screen','Odtworzone ekrany terminala')]:
+            ttk.Radiobutton(body,text=label,variable=mode,value=value).pack(anchor='w')
+        ttk.Checkbutton(body,text='Wyrazenia regularne (Python re)',variable=regex).pack(anchor='w',pady=(8,0))
+        ttk.Checkbutton(body,text='Rozrozniaj wielkosc liter',variable=case).pack(anchor='w')
+        ttk.Label(body,text='Szybkie tryby: regex bajtowy (. i klasy = bajty), wielkosc liter: ASCII.\nEkrany: regex Unicode. Stop przerywa szybkie skanowanie.',justify='left').pack(anchor='w',pady=8)
+        buttons=ttk.Frame(body); buttons.pack(fill='x')
+        def go(direction,entire=False):
+            if not term.get():return
+            try:compile_search(term.get(),regex.get(),case.get(),None if mode.get()=='screen' else self.active_params['enc'])
+            except (re.error,UnicodeError,LookupError,ValueError,OverflowError) as e:messagebox.showerror('Szukaj',str(e),parent=win); return
+            self.query.set(term.get()); self.search_mode.set(mode.get()); self.search_regex.set(regex.get()); self.search_case.set(case.get()); self.last_fast_hit=None
+            win.destroy(); self.search(direction,fresh=True,entire=entire)
+        ttk.Button(buttons,text='Wstecz',command=lambda:go(-1)).pack(side='left')
+        ttk.Button(buttons,text='Dalej',command=lambda:go(1),style='Accent.TButton').pack(side='left',padx=5)
+        ttk.Button(buttons,text='Anuluj',command=win.destroy).pack(side='right')
+        ttk.Button(body,text='Od poczatku logu',command=lambda:go(1,True)).pack(anchor='w',pady=(6,0))
+        win.bind('<Return>',lambda e:go(1)); win.bind('<Escape>',lambda e:win.destroy())
+
+    def cleanup_fast_search(self):
+        proc=self.fast_proc; self.fast_proc=None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:proc.kill(); proc.wait()
+        if self.fast_folder is not None:shutil.rmtree(self.fast_folder,ignore_errors=True); self.fast_folder=None
+
+    def cleanup_plain_search(self):
+        if self.plain_folder is not None:shutil.rmtree(self.plain_folder,ignore_errors=True); self.plain_folder=None
+
+    def start_fast_search(self,direction,fresh,entire=False):
+        origin=self.visible_offset(); key=(self.path,self.query.get(),self.search_mode.get(),self.search_regex.get(),self.search_case.get())
+        previous=self.last_fast_hit
+        boundary=(0 if direction>0 else self.total) if entire else origin
+        if not fresh and previous and previous[0]==key and origin==previous[2]:
+            start,end=previous[1:]; boundary=(end if end>start else end+1) if direction>0 else start
+        if boundary>self.total:
+            self.search_summary='Nie znaleziono kolejnego wystapienia (koniec logu).'; messagebox.showinfo('Szukaj',self.search_summary,parent=self.root); return
+        try:
+            self.fast_folder=Path(tempfile.mkdtemp(prefix='search-',dir=DATA_DIR))
+            if self.search_mode.get()=='plain' and self.plain_folder is None:self.plain_folder=Path(tempfile.mkdtemp(prefix='search-plain-',dir=DATA_DIR))
+        except OSError as e:
+            self.cleanup_fast_search(); messagebox.showerror('Szukaj',str(e),parent=self.root); return
+        self.fast_boundary=boundary; self.fast_direction=direction; self.fast_key=key; self.fast_prefix=self.search_regex.get() and direction<0
+        self.search_range=(boundary,boundary); self.search_summary='Wyszukiwanie w logu...'; self.cancel.clear(); self.busy=True; self.job=('fast-search',None)
+        args=dict(folder=str(self.fast_folder),path=self.path,signature=self.signature,term=self.query.get(),regex=self.search_regex.get(),case=self.search_case.get(),encoding=self.active_params['enc'],mode=self.search_mode.get(),boundary=boundary,direction=direction,plain_folder=str(self.plain_folder))
+        try:
+            job_file=self.fast_folder/'job.json'; job_file.write_text(json.dumps(args),encoding='utf-8')
+            command=([sys.executable] if getattr(sys,'frozen',False) else [sys.executable,str(Path(__file__).resolve())])+['--search-worker',str(job_file)]
+            self.fast_proc=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.cleanup_fast_search(); self.busy=False; messagebox.showerror('Szukaj',str(e),parent=self.root); return
+        self.root.after(25,self.poll_fast_search)
+
+    def poll_fast_search(self):
+        if self.fast_proc is None:return
+        data={}
+        try:data=json.loads((self.fast_folder/'status.json').read_text(encoding='utf-8'))
+        except (OSError,ValueError):pass
+        cancelled=self.cancel.is_set()
+        if cancelled or data.get('done') or self.fast_proc.poll() is not None:
+            # Worker may have exited between the status read and poll.
+            if not cancelled and not data.get('done'):
+                try:data=json.loads((self.fast_folder/'status.json').read_text(encoding='utf-8'))
+                except (OSError,ValueError):pass
+            self.cleanup_fast_search(); self.busy=False
+            span=data.get('span'); boundary=self.fast_boundary; direction=self.fast_direction
+            if cancelled:
+                if self.plain_folder is not None and not (self.plain_folder/'plain.json').exists():self.cleanup_plain_search()
+                self.search_summary='Przerwano wyszukiwanie. '+self.search_summary
+            elif data.get('error') or not data.get('done'):self.search_summary='Blad wyszukiwania: '+data.get('error','proces zakonczyl sie bez wyniku')
+            else:
+                self.search_range=tuple(data['range'])
+                self.search_summary=('Znaleziono: bajty %s - %s. '%tuple(span) if span else 'Nie znaleziono tekstu. ')+f'Zakres wyszukiwania: {self.search_range[0]/max(1,self.total):.2%} - {self.search_range[1]/max(1,self.total):.2%} ({self.search_range[0]:,} - {self.search_range[1]:,} B).'
+                if span:
+                    self.last_fast_hit=(self.fast_key,span[0],span[1]); self.status.set(self.search_summary); self.draw_markers(); self.start_fine(span[1]); return
+            self.status.set(self.search_summary); self.update_frame_counter(); self.draw_markers()
+            if not cancelled:messagebox.showinfo('Szukaj',self.search_summary,parent=self.root)
+            return
+        offset=data.get('offset',0 if self.fast_prefix else self.fast_boundary); phase=data.get('phase','scan'); total=max(1,self.total)
+        if phase=='strip':
+            label=f'Usuwanie ANSI: {offset/total:.1%}'; self.search_range=None
+        elif self.fast_direction>0:
+            self.search_range=(self.fast_boundary,max(self.fast_boundary,offset))
+            label=f'Szukam od {self.fast_boundary/total:.1%}: '+('regex...' if self.search_regex.get() else f'{offset/total:.1%}')
+        elif self.fast_prefix:
+            self.search_range=(0,min(self.fast_boundary,offset)); label=f'Regex wstecz: 0 - {self.fast_boundary/total:.1%} (skanowanie...)'
+        else:
+            self.search_range=(min(self.fast_boundary,offset),self.fast_boundary); label=f'Szukam wstecz od {self.fast_boundary/total:.1%}: {offset/total:.1%}'
+        self.search_summary=label; self.pos.configure(text=label); self.draw_markers(); self.root.after(50,self.poll_fast_search)
+
     def terminal_dialog(self):
         if self.busy:
             messagebox.showinfo('Ustawienia','Najpierw zakoncz lub zatrzymaj biezaca analize.'); return
@@ -771,7 +1058,7 @@ class App:
         ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=13,column=0,sticky='e',padx=4)
         ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=13,column=1,sticky='ew')
     def restore_preferences(self):
-        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step'):
+        for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step','search_mode','search_regex','search_case'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
@@ -780,7 +1067,7 @@ class App:
             if self.settings.get('window_state')=='zoomed': self.root.state('zoomed')
         except (ValueError,tk.TclError): pass
     def remember(self):
-        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step')}
+        self.settings['prefs']={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step','search_mode','search_regex','search_case')}
         self.settings['geometry']=self.root.geometry(); self.settings['window_state']=self.root.state(); self.settings['font_size']=self.font_size; self.settings['font_family']=self.font_preference
         if self.path and self.frames and not self.busy:
             rec=self.settings['files'].setdefault(self.path,{})
@@ -802,7 +1089,7 @@ class App:
     def autosave(self):
         self.remember(); self.root.after(10000,self.autosave)
     def close(self):
-        self.parallel_reset(); self.remember(); self.hide_tip();
+        self.cleanup_fast_search(); self.cleanup_plain_search(); self.parallel_reset(); self.remember(); self.hide_tip();
         if self.source:self.source.close()
         if self.cache:self.cache.close()
         self.root.destroy()
@@ -983,11 +1270,11 @@ class App:
             else: self.geometry_label.set(f'{c} x {r} | recznie')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
         except Exception as e:messagebox.showerror('Ustawienia',str(e));return
-        self.parallel_reset(); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
+        self.cleanup_plain_search(); self.parallel_reset(); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v23')
-        self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v24')
+        self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None; self.last_fast_hit=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.total=os.path.getsize(path)
@@ -1189,6 +1476,7 @@ class App:
             name='style'+str(len(self.tags)); self.text.tag_configure(name,foreground=fg,background=bg,font=self.fonts[key]); self.tags[style]=name
         return self.tags[style]
     def update_frame_counter(self):
+        if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='fast-search':return
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='search':
             self.show_search_progress(); return
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='fine':
@@ -1215,11 +1503,15 @@ class App:
             if args:self.text.insert('end',*args)
         self.text.tag_raise('hit'); self.text.tag_raise('sel'); term=self.query.get()
         if term:
-            pos='1.0'
-            while True:
-                hit=self.text.search(term,pos,stopindex='end',nocase=True)
-                if not hit:break
-                pos=f'{hit}+{len(term)}c'; self.text.tag_add('hit',hit,pos)
+            # Do not evaluate potentially expensive regexes on every redraw.
+            # Literal highlights respect case sensitivity; regex highlights are
+            # intentionally omitted (the search still navigates to the match).
+            if not self.search_regex.get():
+                pos='1.0'
+                while True:
+                    hit=self.text.search(term,pos,stopindex='end',nocase=not self.search_case.get())
+                    if not hit:break
+                    pos=f'{hit}+{len(term)}c'; self.text.tag_add('hit',hit,pos)
         self.text.configure(state='disabled'); self.text.xview_moveto(x); self.text.yview_moveto(yview)
     def slide(self,v):
         # Only seek on release, not for each mouse movement.
@@ -1238,7 +1530,7 @@ class App:
         if self.busy or not self.frames:return
         if kind=='index' and getattr(self,'fine_offset',None) is not None:
             kind,target='step',(self.fine_offset,target-self.index)
-        position=target if kind=='byte' else target[0] if kind=='step' else self.search_origin if kind=='search' else None
+        position=target if kind=='byte' else target[0] if kind=='step' else getattr(self,'search_start',self.search_origin) if kind=='search' else None
         if position is not None:
             if position<self.positions[0] or position>self.scanned:
                 if not self.activate_ready(position): self.seek_checkpoint(position)
@@ -1263,13 +1555,14 @@ class App:
         # Return (finished, matching frame). Continue across checkpoint
         # boundaries when searching backwards, never claim an unscanned range.
         if not self.search_initialized:
-            if self.scanned<self.search_origin and not self.eof:
+            start=getattr(self,'search_start',self.search_origin)
+            if self.scanned<start and not self.eof:
                 self.advance(); return False,None
-            i=max(0,bisect.bisect_right(self.positions,self.search_origin)-1)
+            i=max(0,bisect.bisect_right(self.positions,start)-1)
             if self.search_fresh:
                 self.search_cursor=i-direction; self.inside=False
             else:
-                self.search_cursor=i; self.inside=term in self.frame(i).casefold()
+                self.search_cursor=i; self.inside=bool(term.search(self.frame(i))) if hasattr(term,'search') else term in self.frame(i).casefold()
                 self.mark_searched(self.positions[i]); self.search_count+=1
             self.search_initialized=True
         if self.search_boundary is not None:
@@ -1290,7 +1583,7 @@ class App:
                 self.mark_searched(self.total); return True,None
             self.advance(); return False,None
         self.search_cursor=i; self.mark_searched(self.positions[i]); self.search_count+=1
-        match=term in self.frame(i).casefold()
+        match=bool(term.search(self.frame(i))) if hasattr(term,'search') else term in self.frame(i).casefold()
         if match and not self.inside:return True,i
         if not match:self.inside=False
         return False,None
@@ -1394,12 +1687,17 @@ class App:
                 self.root.after(max(1,int(1000*(max(1/speed,1/30)-elapsed))),self.tick); return
             count=max(1,int(elapsed*speed)); self.play_clock=now
             self.request('index',self.index+min(count, max(1,speed//5)))
-    def search(self,direction,fresh=False):
-        term=self.query.get().casefold()
+    def search(self,direction,fresh=False,entire=False):
+        term=self.query.get()
         if self.busy or not self.frames or not term:return
+        self.playing=False
+        try:term=compile_search(term,self.search_regex.get(),self.search_case.get(),None if self.search_mode.get()=='screen' else self.active_params['enc'])
+        except (re.error,UnicodeError,LookupError,ValueError,OverflowError) as e:messagebox.showerror('Szukaj',str(e),parent=self.root); return
+        if self.search_mode.get()!='screen':self.start_fast_search(direction,fresh,entire); return
         self.playing=False; self.search_origin=self.visible_offset(); self.search_origin_fine=self.fine_offset is not None
         self.search_origin_rows=self.fine_rows if self.search_origin_fine else self.styled_frame(self.index)
-        self.search_range=(self.search_origin,self.search_origin); self.search_count=0; self.search_fresh=fresh
+        self.search_start=(0 if direction>0 else self.total) if entire else self.search_origin
+        self.search_range=(self.search_start,self.search_start); self.search_count=0; self.search_fresh=fresh
         self.search_initialized=False; self.search_boundary=None
         self.request('search',(term,direction)); self.show_search_progress()
     def copy(self):
