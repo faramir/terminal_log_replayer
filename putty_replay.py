@@ -712,7 +712,7 @@ def worker_command(kind,args):
 
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v26'); root.geometry('1100x750')
+        self.root = root; root.title('PuTTY / Vim - Color Replay v27'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -846,7 +846,7 @@ class App:
         folder=getattr(self,'parallel_folder',None)
         if folder:shutil.rmtree(folder,ignore_errors=True)
         self.parallel_folder=None; self.parallel_jobs=[]; self.parallel_ready={}; self.parallel_running={}; self.parallel_failed=set(); self.parallel_error=''; self.parallel_cache_bytes=0; self.last_cache_measure=-100
-        self.index_proc=None; self.index_done=False; self.index_error=''; self.index_progress={}; self.parallel_progress={}; self.last_parallel_poll=-100; self.index_started=0; self.worker_started={}
+        self.index_proc=None; self.index_done=False; self.index_error=''; self.index_progress={}; self.parallel_progress={}; self.last_parallel_poll=-100; self.index_started=0; self.worker_started={}; self.parallel_bases={}; self.parallel_failure_details={}
 
     def parallel_pause(self):
         running=getattr(self,'parallel_running',{})
@@ -904,9 +904,13 @@ class App:
                 with indexbase.with_suffix('.err').open('wb') as err:
                     self.index_proc=subprocess.Popen(worker_command('--index-worker',args),stdout=subprocess.DEVNULL,stderr=err)
             except OSError as e:self.index_error=str(e)
+        # Each worker attempt has its own output files. This prevents a stale
+        # one-file Windows child from overwriting the results of a restarted job.
+        if not hasattr(self,'parallel_bases'):self.parallel_bases={}
+        if not hasattr(self,'parallel_failure_details'):self.parallel_failure_details={}
         # Discover checkpoint files written by the indexer on every poll.
         for job,proc in list(self.parallel_running.items()):
-            base=self.parallel_folder/str(job[0]); report=read_progress(base.with_suffix('.progress.json'))
+            base=self.parallel_bases.get(job,self.parallel_folder/str(job[0])); report=read_progress(base.with_suffix('.progress.json'))
             if report:self.parallel_progress[job]=report
             rc=proc.poll()
             if rc is None:continue
@@ -914,15 +918,22 @@ class App:
             try:
                 if rc:raise ValueError(f'worker exit {rc}')
                 meta=json.loads(base.with_suffix('.json').read_text(encoding='utf-8')); cache=base.with_suffix('.bin')
-                validate_segment_meta(meta,job,cache.stat().st_size)
+                with cache.open('rb') as f:file_size=f.seek(0,2)
+                validate_segment_meta(meta,job,file_size)
                 if job[1]<self.total and not base.with_suffix('.end').is_file():raise ValueError('Missing end state')
-                self.parallel_ready[job]=(meta,cache,cache.stat().st_size)
+                self.parallel_ready[job]=(meta,cache,file_size)
+                self.parallel_failure_details.pop(job,None)
                 if self.frames:self.update_frame_counter()
             except (OSError,ValueError,KeyError) as e:
                 self.parallel_failed.add(job)
                 try:detail=base.with_suffix('.err').read_text(encoding='utf-8',errors='replace')[-800:]
                 except OSError:detail=''
-                self.parallel_error=str(e)+((' | '+(report.get('error') or detail)) if report.get('error') or detail else '')
+                self.parallel_error=f'{job[0]}-{job[1]} B: {e}'+((' | '+(report.get('error') or detail)) if report.get('error') or detail else '')
+                self.parallel_failure_details[job]=self.parallel_error
+                # The rejection occurs in the parent, not the worker. Keep the
+                # diagnostic separate from stderr, and never write log contents.
+                try:base.with_suffix('.parent.err').write_text(self.parallel_error+'\n',encoding='utf-8')
+                except OSError:pass
             self.last_cache_measure=-100
         self.parallel_plan()
         # The configured limit includes the indexer. A 2-process configuration
@@ -932,7 +943,8 @@ class App:
         here=self.visible_offset() if self.frames else 0
         pending.sort(key=lambda j: 0 if j[0]<=here<j[1] else min(abs(here-j[0]),abs(here-j[1])))
         for job in pending[:slots]:
-            base=self.parallel_folder/str(job[0]); base.with_suffix('.json').unlink(missing_ok=True); base.with_suffix('.progress.json').unlink(missing_ok=True); base.with_suffix('.end').unlink(missing_ok=True)
+            base=self.parallel_folder/f'{job[0]}-{job[1]}-{time.time_ns()}'
+            self.parallel_bases[job]=base
             args={'path':self.path,'signature':self.signature,'params':self.active_params,'cp_dir':str(self.cp_dir),'start':job[0],'end':job[1],'total':self.total,'base':str(base),'anchor_folder':str(self.anchor_folder) if self.anchor_folder else None,'cp_pct':0,'cp_step':self.cp_step}
             try:
                 with base.with_suffix('.err').open('wb') as err:
@@ -1062,6 +1074,8 @@ class App:
             if stop>start:c.create_rectangle(left+span*start/self.total,9,left+span*stop/self.total,13,fill='#d5ac70',outline='')
         for start,end in getattr(self,'parallel_ready',{}):
             c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#839d85',outline='')
+        for start,end in getattr(self,'parallel_failed',set()):
+            c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#ba5353',outline='')
         report=getattr(self,'index_progress',{})
         if report:
             offset=min(self.total,max(0,report.get('offset',0)))
@@ -1169,6 +1183,7 @@ class App:
         self.preload.set(True); self.preload_paused=False
         # Retry failed tasks only on explicit request; retain successful caches.
         if getattr(self,'parallel_failed',None):self.parallel_failed.clear()
+        if hasattr(self,'parallel_failure_details'):self.parallel_failure_details.clear()
         self.parallel_error=''; self.index_error=''; self.last_parallel_poll=-100
         self.status.set('Wznowiono analize w tle.')
     def pause_background(self):
@@ -1584,7 +1599,7 @@ class App:
         if getattr(self,"tokens",None) is not None:self.tokens.close()
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v26')
+        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v27')
         self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None; self.last_fast_hit=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
@@ -1687,7 +1702,7 @@ class App:
         refresh(); win.grab_set()
 
     def maybe_checkpoint(self):
-        if not self.cp_pct or not self.scanned or self.scanned % self.block_size:return
+        if not self.cp_pct or not self.scanned:return
         if hasattr(self,'root') and self.preload.get() and int(self.workers.get()) and not self.preload_paused and not getattr(self,'index_error',''):return
         slot, delta = divmod(self.scanned, self.cp_step)
         # One checkpoint per fixed byte interval, in its first half only.
@@ -1748,7 +1763,7 @@ class App:
                     stop=min(boundary,pos+READ_CHUNK); block=data[pos:stop]; pos=stop
                     text=self.filter.feed(self.decoder.decode(block))
                     # No snapshot until a semantic or periodic boundary.
-                    yield pos,text,force and pos==boundary,regular and pos==boundary
+                    yield pos,text,(force and pos==boundary) or (pos==end and end<self.total),regular and pos==boundary
                 if boundary==start and force:yield boundary,'',True,False
             if end==self.total:
                 tail=self.filter.feed(self.decoder.decode(b'',final=True),final=True)
@@ -1760,7 +1775,7 @@ class App:
     def advance(self):
         if self.extend_ready():return True
         try: pos,token,force,regular=next(self.tokens)
-        except StopIteration: self.eof=True; self.scanned=self.total; return False
+        except StopIteration: self.eof=True; self.scanned=getattr(self,'replay_end',self.total); return False
         self.scanned=pos; self.stream.feed(token)
         if not force and not regular:return True
         hidden=self.active_params.get('vim') and self.screen.main_state is not None and getattr(self.screen.cursor,'hidden',False) and pos<self.total
@@ -1774,9 +1789,10 @@ class App:
                 if 0<=y<self.screen.lines:self.lines_cache[y]=row_data(self.screen.buffer[y],self.screen.columns)
             if self.lines_cache!=self.prev:self.append_frame(pos,self.lines_cache)
             self.screen.dirty.clear(); self.first_render=False
-        if regular and self.filter.state=='text' and not self.decoder.getstate()[0]:
-            # Every ~256 KiB, at a safe periodic boundary. Store a full state, not just pixels.
-            if getattr(self,'anchor_folder',None) and pos and pos//ANCHOR_STRIDE>getattr(self,'anchor_slot',-1):
+        if (force or regular) and self.filter.state=='text' and not self.decoder.getstate()[0]:
+            # Checkpoints can be written at any accepted semantic/periodic boundary.
+            # Temporary anchors still follow the periodic cadence.
+            if regular and getattr(self,'anchor_folder',None) and pos and pos//ANCHOR_STRIDE>getattr(self,'anchor_slot',-1):
                 self.anchor_slot=pos//ANCHOR_STRIDE
                 try:store_anchor(self.anchor_folder,pos,self.screen,self.decoder,self.stream,self.frame_base+len(self.frames)-1)
                 except Exception:pass
@@ -1797,6 +1813,8 @@ class App:
         if report.get('rate') is not None:lines.append(f'Indeks: {report["rate"]/1048576:.2f} MiB/s | ostatni raport {max(0,time.time()-report.get("time",time.time())):.1f} s temu')
         for (start,end),r in sorted(getattr(self,'parallel_progress',{}).items()):
             off=r.get('offset',start); lines.append(f'Klatki {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {r.get("rate",0)/1048576:.2f} MiB/s | raport {max(0,time.time()-r.get("time",time.time())):.1f} s temu')
+        for (start,end),detail in sorted(getattr(self,'parallel_failure_details',{}).items()):
+            lines.append(f'Blad zakresu {start/total:.1%}-{end/total:.1%}: {detail}')
         return '\n'.join(lines)
 
     def update_background_label(self):
@@ -2081,11 +2099,20 @@ class App:
 def validate_segment_meta(meta,job,file_size):
     start,end=job
     frames=meta['frames']
-    if meta['end']!=end or type(meta['base']) is not int or meta['base']<1 or not frames or frames[0][0]!=start:raise ValueError('Invalid segment index')
+    if meta['end']!=end or type(meta['base']) is not int or meta['base']<1 or not frames or frames[0][0]!=start:
+        raise ValueError(f'Invalid segment index: range={start}-{end}, meta_end={meta.get("end")}, base={meta.get("base")}, frames={len(frames)}')
     prev_pos=start; prev_end=0
-    for pos,off,size in frames:
-        if not (prev_pos<=pos<=end and off>=prev_end and size>0 and off+size<=file_size):raise ValueError('Invalid cached frame')
-        prev_pos=pos; prev_end=off+size
+    for i,entry in enumerate(frames):
+        if not isinstance(entry,(tuple,list)) or len(entry)!=3 or any(type(v) is not int for v in entry):
+            raise ValueError(f'Invalid cached frame #{i}: malformed index entry')
+        pos,off,size=entry
+        if not prev_pos<=pos<=end:reason='log offset out of order or outside segment'
+        elif off<prev_end:reason='overlapping or backwards cache offset'
+        elif size<=0:reason='nonpositive compressed size'
+        elif off+size>file_size:reason='cache file shorter than frame index'
+        else:
+            prev_pos=pos; prev_end=off+size; continue
+        raise ValueError(f'Invalid cached frame #{i}: {reason}; pos={pos}, prev_pos={prev_pos}, off={off}, size={size}, prev_end={prev_end}, file_size={file_size}, range={start}-{end}')
 
 
 def read_checkpoint(path):
@@ -2142,7 +2169,7 @@ def segment_worker(args):
         a.screen.__dict__.update(thaw_state(state,c,r)); a.decoder.setstate(dec)
     else:utf8=not a.active_params['graphics']
     a.stream=pyte.Stream(a.screen); a.stream.use_utf8=utf8; a.block_size=int(a.active_params['batch']); a.cp_pct=int(args.get('cp_pct',0)) if end==a.total else 0; a.cp_dir=cp; a.cp_step=int(args.get('cp_step',max(1,a.block_size))); a.cp_next=start//a.cp_step+1; a.cp_error=None; a.anchor_folder=Path(args['anchor_folder']) if args.get('anchor_folder') else None; a.anchor_slot=start//ANCHOR_STRIDE-1; a.frames=[]; a.positions=[]; a.prev=None; a.scanned=start; a.eof=False; a.last_vim_frame=start; a.first_render=True
-    with open(a.path,'rb') as a.source, open(base.with_suffix('.bin'),'w+b') as a.cache:
+    with open(a.path,'rb') as a.source, open(base.with_suffix('.bin.part'),'w+b') as a.cache:
         a.source.seek(start); a.tokens=a.token_stream(); a.lines_cache=[row_data(a.screen.buffer[y],c) for y in range(r)]; a.append_frame(start,a.lines_cache)
         progress=base.with_suffix('.progress.json'); began=time.monotonic(); last=0
         def report(done=False):
@@ -2152,7 +2179,7 @@ def segment_worker(args):
             a.advance()
             if time.monotonic()-last>=.25:
                 report(); last=time.monotonic()
-        a.tokens.close(); report(True)
+        a.tokens.close(); report()
         if end<a.total:
             if a.scanned!=end or a.frame_base+len(a.frames)-1!=expected[3]:raise ValueError('Checkpoint frame mismatch')
             expected_screen=Terminal(c,r); expected_screen.__dict__.update(thaw_state(expected[0],c,r))
@@ -2160,7 +2187,12 @@ def segment_worker(args):
     st=os.stat(a.path)
     if [st.st_size,st.st_mtime_ns]!=args['signature']:raise ValueError('Log changed')
     if end_data is not None:base.with_suffix('.end').write_bytes(end_data)
-    tmp=base.with_suffix('.tmp'); tmp.write_text(json.dumps({'base':a.frame_base,'end':end,'frames':a.frames}),encoding='utf-8'); os.replace(tmp,base.with_suffix('.json'))
+    meta={'base':a.frame_base,'end':end,'frames':a.frames}
+    with base.with_suffix('.bin.part').open('rb') as f:file_size=f.seek(0,2)
+    validate_segment_meta(meta,(start,end),file_size)
+    os.replace(base.with_suffix('.bin.part'),base.with_suffix('.bin'))
+    tmp=base.with_suffix('.tmp'); tmp.write_text(json.dumps(meta),encoding='utf-8'); os.replace(tmp,base.with_suffix('.json'))
+    report(True)
 
 if __name__=='__main__':
     if len(sys.argv)>2 and sys.argv[1] in ('--segment-worker','--index-worker'):
