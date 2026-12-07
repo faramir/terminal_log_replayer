@@ -226,7 +226,7 @@ try:
 except ImportError:
     if __name__!='__main__' or (len(sys.argv)>1 and sys.argv[1] in ('--segment-worker','--index-worker')):raise
     root = tk.Tk(); root.withdraw()
-    messagebox.showerror('Brak biblioteki', 'Uruchom: python -m pip install pyte')
+    messagebox.showerror('Missing dependency', 'Run: python -m pip install pyte')
     raise SystemExit(1)
 
 # Keep terminal control sequences intact, and split normal text at line breaks.
@@ -444,10 +444,10 @@ def scan_geometry(path, fallback_cols, fallback_rows):
     # Unknown dimensions: never choose below an observed in-range address.
     c=e['cols'] or max(fallback_cols,min(500,e['min_cols']))
     r=e['rows'] or max(fallback_rows,min(200,e['min_rows']))
-    notes=['auto: caly log']
-    if not e['cols'] or not e['rows']:notes.append('wymiary czesciowo szacowane')
-    if len(e['widths'])>1 or len(e['heights'])>1:notes.append('mozliwe zmiany rozmiaru; uzyto jednego rozmiaru')
-    if e['min_cols']>500 or e['min_rows']>200:notes.append('adres poza limitem emulatora')
+    notes=['auto: entire log']
+    if not e['cols'] or not e['rows']:notes.append('dimensions partially estimated')
+    if len(e['widths'])>1 or len(e['heights'])>1:notes.append('possible size changes; using one geometry')
+    if e['min_cols']>500 or e['min_rows']>200:notes.append('address outside emulator limits')
     return c,r,' | '.join(notes),e
 
 # Verify actual glyph advances: Tk can silently substitute a proportional font.
@@ -736,9 +736,923 @@ def retry_failed_segments(app, job=None):
     return len(jobs)
 
 
+APP_NAME = "Terminal Log Replayer"
+APP_VERSION = "29"
+PROJECT_URL = "https://github.com/faramir/log_viewer"
+PROJECT_AUTHOR = "faramir"
+
+PROJECT_LICENSE = """BSD 3-Clause License
+
+Copyright (c) 2026, faramir
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+"""
+GPL_LICENSE = """                    GNU GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+                            Preamble
+
+  The GNU General Public License is a free, copyleft license for
+software and other kinds of works.
+
+  The licenses for most software and other practical works are designed
+to take away your freedom to share and change the works.  By contrast,
+the GNU General Public License is intended to guarantee your freedom to
+share and change all versions of a program--to make sure it remains free
+software for all its users.  We, the Free Software Foundation, use the
+GNU General Public License for most of our software; it applies also to
+any other work released this way by its authors.  You can apply it to
+your programs, too.
+
+  When we speak of free software, we are referring to freedom, not
+price.  Our General Public Licenses are designed to make sure that you
+have the freedom to distribute copies of free software (and charge for
+them if you wish), that you receive source code or can get it if you
+want it, that you can change the software or use pieces of it in new
+free programs, and that you know you can do these things.
+
+  To protect your rights, we need to prevent others from denying you
+these rights or asking you to surrender the rights.  Therefore, you have
+certain responsibilities if you distribute copies of the software, or if
+you modify it: responsibilities to respect the freedom of others.
+
+  For example, if you distribute copies of such a program, whether
+gratis or for a fee, you must pass on to the recipients the same
+freedoms that you received.  You must make sure that they, too, receive
+or can get the source code.  And you must show them these terms so they
+know their rights.
+
+  Developers that use the GNU GPL protect your rights with two steps:
+(1) assert copyright on the software, and (2) offer you this License
+giving you legal permission to copy, distribute and/or modify it.
+
+  For the developers' and authors' protection, the GPL clearly explains
+that there is no warranty for this free software.  For both users' and
+authors' sake, the GPL requires that modified versions be marked as
+changed, so that their problems will not be attributed erroneously to
+authors of previous versions.
+
+  Some devices are designed to deny users access to install or run
+modified versions of the software inside them, although the manufacturer
+can do so.  This is fundamentally incompatible with the aim of
+protecting users' freedom to change the software.  The systematic
+pattern of such abuse occurs in the area of products for individuals to
+use, which is precisely where it is most unacceptable.  Therefore, we
+have designed this version of the GPL to prohibit the practice for those
+products.  If such problems arise substantially in other domains, we
+stand ready to extend this provision to those domains in future versions
+of the GPL, as needed to protect the freedom of users.
+
+  Finally, every program is threatened constantly by software patents.
+States should not allow patents to restrict development and use of
+software on general-purpose computers, but in those that do, we wish to
+avoid the special danger that patents applied to a free program could
+make it effectively proprietary.  To prevent this, the GPL assures that
+patents cannot be used to render the program non-free.
+
+  The precise terms and conditions for copying, distribution and
+modification follow.
+
+                       TERMS AND CONDITIONS
+
+  0. Definitions.
+
+  "This License" refers to version 3 of the GNU General Public License.
+
+  "Copyright" also means copyright-like laws that apply to other kinds of
+works, such as semiconductor masks.
+
+  "The Program" refers to any copyrightable work licensed under this
+License.  Each licensee is addressed as "you".  "Licensees" and
+"recipients" may be individuals or organizations.
+
+  To "modify" a work means to copy from or adapt all or part of the work
+in a fashion requiring copyright permission, other than the making of an
+exact copy.  The resulting work is called a "modified version" of the
+earlier work or a work "based on" the earlier work.
+
+  A "covered work" means either the unmodified Program or a work based
+on the Program.
+
+  To "propagate" a work means to do anything with it that, without
+permission, would make you directly or secondarily liable for
+infringement under applicable copyright law, except executing it on a
+computer or modifying a private copy.  Propagation includes copying,
+distribution (with or without modification), making available to the
+public, and in some countries other activities as well.
+
+  To "convey" a work means any kind of propagation that enables other
+parties to make or receive copies.  Mere interaction with a user through
+a computer network, with no transfer of a copy, is not conveying.
+
+  An interactive user interface displays "Appropriate Legal Notices"
+to the extent that it includes a convenient and prominently visible
+feature that (1) displays an appropriate copyright notice, and (2)
+tells the user that there is no warranty for the work (except to the
+extent that warranties are provided), that licensees may convey the
+work under this License, and how to view a copy of this License.  If
+the interface presents a list of user commands or options, such as a
+menu, a prominent item in the list meets this criterion.
+
+  1. Source Code.
+
+  The "source code" for a work means the preferred form of the work
+for making modifications to it.  "Object code" means any non-source
+form of a work.
+
+  A "Standard Interface" means an interface that either is an official
+standard defined by a recognized standards body, or, in the case of
+interfaces specified for a particular programming language, one that
+is widely used among developers working in that language.
+
+  The "System Libraries" of an executable work include anything, other
+than the work as a whole, that (a) is included in the normal form of
+packaging a Major Component, but which is not part of that Major
+Component, and (b) serves only to enable use of the work with that
+Major Component, or to implement a Standard Interface for which an
+implementation is available to the public in source code form.  A
+"Major Component", in this context, means a major essential component
+(kernel, window system, and so on) of the specific operating system
+(if any) on which the executable work runs, or a compiler used to
+produce the work, or an object code interpreter used to run it.
+
+  The "Corresponding Source" for a work in object code form means all
+the source code needed to generate, install, and (for an executable
+work) run the object code and to modify the work, including scripts to
+control those activities.  However, it does not include the work's
+System Libraries, or general-purpose tools or generally available free
+programs which are used unmodified in performing those activities but
+which are not part of the work.  For example, Corresponding Source
+includes interface definition files associated with source files for
+the work, and the source code for shared libraries and dynamically
+linked subprograms that the work is specifically designed to require,
+such as by intimate data communication or control flow between those
+subprograms and other parts of the work.
+
+  The Corresponding Source need not include anything that users
+can regenerate automatically from other parts of the Corresponding
+Source.
+
+  The Corresponding Source for a work in source code form is that
+same work.
+
+  2. Basic Permissions.
+
+  All rights granted under this License are granted for the term of
+copyright on the Program, and are irrevocable provided the stated
+conditions are met.  This License explicitly affirms your unlimited
+permission to run the unmodified Program.  The output from running a
+covered work is covered by this License only if the output, given its
+content, constitutes a covered work.  This License acknowledges your
+rights of fair use or other equivalent, as provided by copyright law.
+
+  You may make, run and propagate covered works that you do not
+convey, without conditions so long as your license otherwise remains
+in force.  You may convey covered works to others for the sole purpose
+of having them make modifications exclusively for you, or provide you
+with facilities for running those works, provided that you comply with
+the terms of this License in conveying all material for which you do
+not control copyright.  Those thus making or running the covered works
+for you must do so exclusively on your behalf, under your direction
+and control, on terms that prohibit them from making any copies of
+your copyrighted material outside their relationship with you.
+
+  Conveying under any other circumstances is permitted solely under
+the conditions stated below.  Sublicensing is not allowed; section 10
+makes it unnecessary.
+
+  3. Protecting Users' Legal Rights From Anti-Circumvention Law.
+
+  No covered work shall be deemed part of an effective technological
+measure under any applicable law fulfilling obligations under article
+11 of the WIPO copyright treaty adopted on 20 December 1996, or
+similar laws prohibiting or restricting circumvention of such
+measures.
+
+  When you convey a covered work, you waive any legal power to forbid
+circumvention of technological measures to the extent such circumvention
+is effected by exercising rights under this License with respect to
+the covered work, and you disclaim any intention to limit operation or
+modification of the work as a means of enforcing, against the work's
+users, your or third parties' legal rights to forbid circumvention of
+technological measures.
+
+  4. Conveying Verbatim Copies.
+
+  You may convey verbatim copies of the Program's source code as you
+receive it, in any medium, provided that you conspicuously and
+appropriately publish on each copy an appropriate copyright notice;
+keep intact all notices stating that this License and any
+non-permissive terms added in accord with section 7 apply to the code;
+keep intact all notices of the absence of any warranty; and give all
+recipients a copy of this License along with the Program.
+
+  You may charge any price or no price for each copy that you convey,
+and you may offer support or warranty protection for a fee.
+
+  5. Conveying Modified Source Versions.
+
+  You may convey a work based on the Program, or the modifications to
+produce it from the Program, in the form of source code under the
+terms of section 4, provided that you also meet all of these conditions:
+
+    a) The work must carry prominent notices stating that you modified
+    it, and giving a relevant date.
+
+    b) The work must carry prominent notices stating that it is
+    released under this License and any conditions added under section
+    7.  This requirement modifies the requirement in section 4 to
+    "keep intact all notices".
+
+    c) You must license the entire work, as a whole, under this
+    License to anyone who comes into possession of a copy.  This
+    License will therefore apply, along with any applicable section 7
+    additional terms, to the whole of the work, and all its parts,
+    regardless of how they are packaged.  This License gives no
+    permission to license the work in any other way, but it does not
+    invalidate such permission if you have separately received it.
+
+    d) If the work has interactive user interfaces, each must display
+    Appropriate Legal Notices; however, if the Program has interactive
+    interfaces that do not display Appropriate Legal Notices, your
+    work need not make them do so.
+
+  A compilation of a covered work with other separate and independent
+works, which are not by their nature extensions of the covered work,
+and which are not combined with it such as to form a larger program,
+in or on a volume of a storage or distribution medium, is called an
+"aggregate" if the compilation and its resulting copyright are not
+used to limit the access or legal rights of the compilation's users
+beyond what the individual works permit.  Inclusion of a covered work
+in an aggregate does not cause this License to apply to the other
+parts of the aggregate.
+
+  6. Conveying Non-Source Forms.
+
+  You may convey a covered work in object code form under the terms
+of sections 4 and 5, provided that you also convey the
+machine-readable Corresponding Source under the terms of this License,
+in one of these ways:
+
+    a) Convey the object code in, or embodied in, a physical product
+    (including a physical distribution medium), accompanied by the
+    Corresponding Source fixed on a durable physical medium
+    customarily used for software interchange.
+
+    b) Convey the object code in, or embodied in, a physical product
+    (including a physical distribution medium), accompanied by a
+    written offer, valid for at least three years and valid for as
+    long as you offer spare parts or customer support for that product
+    model, to give anyone who possesses the object code either (1) a
+    copy of the Corresponding Source for all the software in the
+    product that is covered by this License, on a durable physical
+    medium customarily used for software interchange, for a price no
+    more than your reasonable cost of physically performing this
+    conveying of source, or (2) access to copy the
+    Corresponding Source from a network server at no charge.
+
+    c) Convey individual copies of the object code with a copy of the
+    written offer to provide the Corresponding Source.  This
+    alternative is allowed only occasionally and noncommercially, and
+    only if you received the object code with such an offer, in accord
+    with subsection 6b.
+
+    d) Convey the object code by offering access from a designated
+    place (gratis or for a charge), and offer equivalent access to the
+    Corresponding Source in the same way through the same place at no
+    further charge.  You need not require recipients to copy the
+    Corresponding Source along with the object code.  If the place to
+    copy the object code is a network server, the Corresponding Source
+    may be on a different server (operated by you or a third party)
+    that supports equivalent copying facilities, provided you maintain
+    clear directions next to the object code saying where to find the
+    Corresponding Source.  Regardless of what server hosts the
+    Corresponding Source, you remain obligated to ensure that it is
+    available for as long as needed to satisfy these requirements.
+
+    e) Convey the object code using peer-to-peer transmission, provided
+    you inform other peers where the object code and Corresponding
+    Source of the work are being offered to the general public at no
+    charge under subsection 6d.
+
+  A separable portion of the object code, whose source code is excluded
+from the Corresponding Source as a System Library, need not be
+included in conveying the object code work.
+
+  A "User Product" is either (1) a "consumer product", which means any
+tangible personal property which is normally used for personal, family,
+or household purposes, or (2) anything designed or sold for incorporation
+into a dwelling.  In determining whether a product is a consumer product,
+doubtful cases shall be resolved in favor of coverage.  For a particular
+product received by a particular user, "normally used" refers to a
+typical or common use of that class of product, regardless of the status
+of the particular user or of the way in which the particular user
+actually uses, or expects or is expected to use, the product.  A product
+is a consumer product regardless of whether the product has substantial
+commercial, industrial or non-consumer uses, unless such uses represent
+the only significant mode of use of the product.
+
+  "Installation Information" for a User Product means any methods,
+procedures, authorization keys, or other information required to install
+and execute modified versions of a covered work in that User Product from
+a modified version of its Corresponding Source.  The information must
+suffice to ensure that the continued functioning of the modified object
+code is in no case prevented or interfered with solely because
+modification has been made.
+
+  If you convey an object code work under this section in, or with, or
+specifically for use in, a User Product, and the conveying occurs as
+part of a transaction in which the right of possession and use of the
+User Product is transferred to the recipient in perpetuity or for a
+fixed term (regardless of how the transaction is characterized), the
+Corresponding Source conveyed under this section must be accompanied
+by the Installation Information.  But this requirement does not apply
+if neither you nor any third party retains the ability to install
+modified object code on the User Product (for example, the work has
+been installed in ROM).
+
+  The requirement to provide Installation Information does not include a
+requirement to continue to provide support service, warranty, or updates
+for a work that has been modified or installed by the recipient, or for
+the User Product in which it has been modified or installed.  Access to a
+network may be denied when the modification itself materially and
+adversely affects the operation of the network or violates the rules and
+protocols for communication across the network.
+
+  Corresponding Source conveyed, and Installation Information provided,
+in accord with this section must be in a format that is publicly
+documented (and with an implementation available to the public in
+source code form), and must require no special password or key for
+unpacking, reading or copying.
+
+  7. Additional Terms.
+
+  "Additional permissions" are terms that supplement the terms of this
+License by making exceptions from one or more of its conditions.
+Additional permissions that are applicable to the entire Program shall
+be treated as though they were included in this License, to the extent
+that they are valid under applicable law.  If additional permissions
+apply only to part of the Program, that part may be used separately
+under those permissions, but the entire Program remains governed by
+this License without regard to the additional permissions.
+
+  When you convey a copy of a covered work, you may at your option
+remove any additional permissions from that copy, or from any part of
+it.  (Additional permissions may be written to require their own
+removal in certain cases when you modify the work.)  You may place
+additional permissions on material, added by you to a covered work,
+for which you have or can give appropriate copyright permission.
+
+  Notwithstanding any other provision of this License, for material you
+add to a covered work, you may (if authorized by the copyright holders of
+that material) supplement the terms of this License with terms:
+
+    a) Disclaiming warranty or limiting liability differently from the
+    terms of sections 15 and 16 of this License; or
+
+    b) Requiring preservation of specified reasonable legal notices or
+    author attributions in that material or in the Appropriate Legal
+    Notices displayed by works containing it; or
+
+    c) Prohibiting misrepresentation of the origin of that material, or
+    requiring that modified versions of such material be marked in
+    reasonable ways as different from the original version; or
+
+    d) Limiting the use for publicity purposes of names of licensors or
+    authors of the material; or
+
+    e) Declining to grant rights under trademark law for use of some
+    trade names, trademarks, or service marks; or
+
+    f) Requiring indemnification of licensors and authors of that
+    material by anyone who conveys the material (or modified versions of
+    it) with contractual assumptions of liability to the recipient, for
+    any liability that these contractual assumptions directly impose on
+    those licensors and authors.
+
+  All other non-permissive additional terms are considered "further
+restrictions" within the meaning of section 10.  If the Program as you
+received it, or any part of it, contains a notice stating that it is
+governed by this License along with a term that is a further
+restriction, you may remove that term.  If a license document contains
+a further restriction but permits relicensing or conveying under this
+License, you may add to a covered work material governed by the terms
+of that license document, provided that the further restriction does
+not survive such relicensing or conveying.
+
+  If you add terms to a covered work in accord with this section, you
+must place, in the relevant source files, a statement of the
+additional terms that apply to those files, or a notice indicating
+where to find the applicable terms.
+
+  Additional terms, permissive or non-permissive, may be stated in the
+form of a separately written license, or stated as exceptions;
+the above requirements apply either way.
+
+  8. Termination.
+
+  You may not propagate or modify a covered work except as expressly
+provided under this License.  Any attempt otherwise to propagate or
+modify it is void, and will automatically terminate your rights under
+this License (including any patent licenses granted under the third
+paragraph of section 11).
+
+  However, if you cease all violation of this License, then your
+license from a particular copyright holder is reinstated (a)
+provisionally, unless and until the copyright holder explicitly and
+finally terminates your license, and (b) permanently, if the copyright
+holder fails to notify you of the violation by some reasonable means
+prior to 60 days after the cessation.
+
+  Moreover, your license from a particular copyright holder is
+reinstated permanently if the copyright holder notifies you of the
+violation by some reasonable means, this is the first time you have
+received notice of violation of this License (for any work) from that
+copyright holder, and you cure the violation prior to 30 days after
+your receipt of the notice.
+
+  Termination of your rights under this section does not terminate the
+licenses of parties who have received copies or rights from you under
+this License.  If your rights have been terminated and not permanently
+reinstated, you do not qualify to receive new licenses for the same
+material under section 10.
+
+  9. Acceptance Not Required for Having Copies.
+
+  You are not required to accept this License in order to receive or
+run a copy of the Program.  Ancillary propagation of a covered work
+occurring solely as a consequence of using peer-to-peer transmission
+to receive a copy likewise does not require acceptance.  However,
+nothing other than this License grants you permission to propagate or
+modify any covered work.  These actions infringe copyright if you do
+not accept this License.  Therefore, by modifying or propagating a
+covered work, you indicate your acceptance of this License to do so.
+
+  10. Automatic Licensing of Downstream Recipients.
+
+  Each time you convey a covered work, the recipient automatically
+receives a license from the original licensors, to run, modify and
+propagate that work, subject to this License.  You are not responsible
+for enforcing compliance by third parties with this License.
+
+  An "entity transaction" is a transaction transferring control of an
+organization, or substantially all assets of one, or subdividing an
+organization, or merging organizations.  If propagation of a covered
+work results from an entity transaction, each party to that
+transaction who receives a copy of the work also receives whatever
+licenses to the work the party's predecessor in interest had or could
+give under the previous paragraph, plus a right to possession of the
+Corresponding Source of the work from the predecessor in interest, if
+the predecessor has it or can get it with reasonable efforts.
+
+  You may not impose any further restrictions on the exercise of the
+rights granted or affirmed under this License.  For example, you may
+not impose a license fee, royalty, or other charge for exercise of
+rights granted under this License, and you may not initiate litigation
+(including a cross-claim or counterclaim in a lawsuit) alleging that
+any patent claim is infringed by making, using, selling, offering for
+sale, or importing the Program or any portion of it.
+
+  11. Patents.
+
+  A "contributor" is a copyright holder who authorizes use under this
+License of the Program or a work on which the Program is based.  The
+work thus licensed is called the contributor's "contributor version".
+
+  A contributor's "essential patent claims" are all patent claims
+owned or controlled by the contributor, whether already acquired or
+hereafter acquired, that would be infringed by some manner, permitted
+by this License, of making, using, or selling its contributor version,
+but do not include claims that would be infringed only as a
+consequence of further modification of the contributor version.  For
+purposes of this definition, "control" includes the right to grant
+patent sublicenses in a manner consistent with the requirements of
+this License.
+
+  Each contributor grants you a non-exclusive, worldwide, royalty-free
+patent license under the contributor's essential patent claims, to
+make, use, sell, offer for sale, import and otherwise run, modify and
+propagate the contents of its contributor version.
+
+  In the following three paragraphs, a "patent license" is any express
+agreement or commitment, however denominated, not to enforce a patent
+(such as an express permission to practice a patent or covenant not to
+sue for patent infringement).  To "grant" such a patent license to a
+party means to make such an agreement or commitment not to enforce a
+patent against the party.
+
+  If you convey a covered work, knowingly relying on a patent license,
+and the Corresponding Source of the work is not available for anyone
+to copy, free of charge and under the terms of this License, through a
+publicly available network server or other readily accessible means,
+then you must either (1) cause the Corresponding Source to be so
+available, or (2) arrange to deprive yourself of the benefit of the
+patent license for this particular work, or (3) arrange, in a manner
+consistent with the requirements of this License, to extend the patent
+license to downstream recipients.  "Knowingly relying" means you have
+actual knowledge that, but for the patent license, your conveying the
+covered work in a country, or your recipient's use of the covered work
+in a country, would infringe one or more identifiable patents in that
+country that you have reason to believe are valid.
+
+  If, pursuant to or in connection with a single transaction or
+arrangement, you convey, or propagate by procuring conveyance of, a
+covered work, and grant a patent license to some of the parties
+receiving the covered work authorizing them to use, propagate, modify
+or convey a specific copy of the covered work, then the patent license
+you grant is automatically extended to all recipients of the covered
+work and works based on it.
+
+  A patent license is "discriminatory" if it does not include within
+the scope of its coverage, prohibits the exercise of, or is
+conditioned on the non-exercise of one or more of the rights that are
+specifically granted under this License.  You may not convey a covered
+work if you are a party to an arrangement with a third party that is
+in the business of distributing software, under which you make payment
+to the third party based on the extent of your activity of conveying
+the work, and under which the third party grants, to any of the
+parties who would receive the covered work from you, a discriminatory
+patent license (a) in connection with copies of the covered work
+conveyed by you (or copies made from those copies), or (b) primarily
+for and in connection with specific products or compilations that
+contain the covered work, unless you entered into that arrangement,
+or that patent license was granted, prior to 28 March 2007.
+
+  Nothing in this License shall be construed as excluding or limiting
+any implied license or other defenses to infringement that may
+otherwise be available to you under applicable patent law.
+
+  12. No Surrender of Others' Freedom.
+
+  If conditions are imposed on you (whether by court order, agreement or
+otherwise) that contradict the conditions of this License, they do not
+excuse you from the conditions of this License.  If you cannot convey a
+covered work so as to satisfy simultaneously your obligations under this
+License and any other pertinent obligations, then as a consequence you may
+not convey it at all.  For example, if you agree to terms that obligate you
+to collect a royalty for further conveying from those to whom you convey
+the Program, the only way you could satisfy both those terms and this
+License would be to refrain entirely from conveying the Program.
+
+  13. Use with the GNU Affero General Public License.
+
+  Notwithstanding any other provision of this License, you have
+permission to link or combine any covered work with a work licensed
+under version 3 of the GNU Affero General Public License into a single
+combined work, and to convey the resulting work.  The terms of this
+License will continue to apply to the part which is the covered work,
+but the special requirements of the GNU Affero General Public License,
+section 13, concerning interaction through a network will apply to the
+combination as such.
+
+  14. Revised Versions of this License.
+
+  The Free Software Foundation may publish revised and/or new versions of
+the GNU General Public License from time to time.  Such new versions will
+be similar in spirit to the present version, but may differ in detail to
+address new problems or concerns.
+
+  Each version is given a distinguishing version number.  If the
+Program specifies that a certain numbered version of the GNU General
+Public License "or any later version" applies to it, you have the
+option of following the terms and conditions either of that numbered
+version or of any later version published by the Free Software
+Foundation.  If the Program does not specify a version number of the
+GNU General Public License, you may choose any version ever published
+by the Free Software Foundation.
+
+  If the Program specifies that a proxy can decide which future
+versions of the GNU General Public License can be used, that proxy's
+public statement of acceptance of a version permanently authorizes you
+to choose that version for the Program.
+
+  Later license versions may give you additional or different
+permissions.  However, no additional obligations are imposed on any
+author or copyright holder as a result of your choosing to follow a
+later version.
+
+  15. Disclaimer of Warranty.
+
+  THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY
+APPLICABLE LAW.  EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT
+HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY
+OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM
+IS WITH YOU.  SHOULD THE PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF
+ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
+
+  16. Limitation of Liability.
+
+  IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
+WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MODIFIES AND/OR CONVEYS
+THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY
+GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
+USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF
+DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD
+PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS),
+EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGES.
+
+  17. Interpretation of Sections 15 and 16.
+
+  If the disclaimer of warranty and limitation of liability provided
+above cannot be given local legal effect according to their terms,
+reviewing courts shall apply local law that most closely approximates
+an absolute waiver of all civil liability in connection with the
+Program, unless a warranty or assumption of liability accompanies a
+copy of the Program in return for a fee.
+
+                     END OF TERMS AND CONDITIONS
+
+            How to Apply These Terms to Your New Programs
+
+  If you develop a new program, and you want it to be of the greatest
+possible use to the public, the best way to achieve this is to make it
+free software which everyone can redistribute and change under these terms.
+
+  To do so, attach the following notices to the program.  It is safest
+to attach them to the start of each source file to most effectively
+state the exclusion of warranty; and each file should have at least
+the "copyright" line and a pointer to where the full notice is found.
+
+    <one line to give the program's name and a brief idea of what it does.>
+    Copyright (C) <year>  <name of author>
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+Also add information on how to contact you by electronic and paper mail.
+
+  If the program does terminal interaction, make it output a short
+notice like this when it starts in an interactive mode:
+
+    <program>  Copyright (C) <year>  <name of author>
+    This program comes with ABSOLUTELY NO WARRANTY; for details type `show w'.
+    This is free software, and you are welcome to redistribute it
+    under certain conditions; type `show c' for details.
+
+The hypothetical commands `show w' and `show c' should show the appropriate
+parts of the General Public License.  Of course, your program's commands
+might be different; for a GUI interface, you would use an "about box".
+
+  You should also get your employer (if you work as a programmer) or school,
+if any, to sign a "copyright disclaimer" for the program, if necessary.
+For more information on this, and how to apply and follow the GNU GPL, see
+<https://www.gnu.org/licenses/>.
+
+  The GNU General Public License does not permit incorporating your program
+into proprietary programs.  If your program is a subroutine library, you
+may consider it more useful to permit linking proprietary applications with
+the library.  If this is what you want to do, use the GNU Lesser General
+Public License instead of this License.  But first, please read
+<https://www.gnu.org/licenses/why-not-lgpl.html>.
+"""
+LGPL_LICENSE = """                   GNU LESSER GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+
+  This version of the GNU Lesser General Public License incorporates
+the terms and conditions of version 3 of the GNU General Public
+License, supplemented by the additional permissions listed below.
+
+  0. Additional Definitions.
+
+  As used herein, "this License" refers to version 3 of the GNU Lesser
+General Public License, and the "GNU GPL" refers to version 3 of the GNU
+General Public License.
+
+  "The Library" refers to a covered work governed by this License,
+other than an Application or a Combined Work as defined below.
+
+  An "Application" is any work that makes use of an interface provided
+by the Library, but which is not otherwise based on the Library.
+Defining a subclass of a class defined by the Library is deemed a mode
+of using an interface provided by the Library.
+
+  A "Combined Work" is a work produced by combining or linking an
+Application with the Library.  The particular version of the Library
+with which the Combined Work was made is also called the "Linked
+Version".
+
+  The "Minimal Corresponding Source" for a Combined Work means the
+Corresponding Source for the Combined Work, excluding any source code
+for portions of the Combined Work that, considered in isolation, are
+based on the Application, and not on the Linked Version.
+
+  The "Corresponding Application Code" for a Combined Work means the
+object code and/or source code for the Application, including any data
+and utility programs needed for reproducing the Combined Work from the
+Application, but excluding the System Libraries of the Combined Work.
+
+  1. Exception to Section 3 of the GNU GPL.
+
+  You may convey a covered work under sections 3 and 4 of this License
+without being bound by section 3 of the GNU GPL.
+
+  2. Conveying Modified Versions.
+
+  If you modify a copy of the Library, and, in your modifications, a
+facility refers to a function or data to be supplied by an Application
+that uses the facility (other than as an argument passed when the
+facility is invoked), then you may convey a copy of the modified
+version:
+
+   a) under this License, provided that you make a good faith effort to
+   ensure that, in the event an Application does not supply the
+   function or data, the facility still operates, and performs
+   whatever part of its purpose remains meaningful, or
+
+   b) under the GNU GPL, with none of the additional permissions of
+   this License applicable to that copy.
+
+  3. Object Code Incorporating Material from Library Header Files.
+
+  The object code form of an Application may incorporate material from
+a header file that is part of the Library.  You may convey such object
+code under terms of your choice, provided that, if the incorporated
+material is not limited to numerical parameters, data structure
+layouts and accessors, or small macros, inline functions and templates
+(ten or fewer lines in length), you do both of the following:
+
+   a) Give prominent notice with each copy of the object code that the
+   Library is used in it and that the Library and its use are
+   covered by this License.
+
+   b) Accompany the object code with a copy of the GNU GPL and this license
+   document.
+
+  4. Combined Works.
+
+  You may convey a Combined Work under terms of your choice that,
+taken together, effectively do not restrict modification of the
+portions of the Library contained in the Combined Work and reverse
+engineering for debugging such modifications, if you also do each of
+the following:
+
+   a) Give prominent notice with each copy of the Combined Work that
+   the Library is used in it and that the Library and its use are
+   covered by this License.
+
+   b) Accompany the Combined Work with a copy of the GNU GPL and this license
+   document.
+
+   c) For a Combined Work that displays copyright notices during
+   execution, include the copyright notice for the Library among
+   these notices, as well as a reference directing the user to the
+   copies of the GNU GPL and this license document.
+
+   d) Do one of the following:
+
+       0) Convey the Minimal Corresponding Source under the terms of this
+       License, and the Corresponding Application Code in a form
+       suitable for, and under terms that permit, the user to
+       recombine or relink the Application with a modified version of
+       the Linked Version to produce a modified Combined Work, in the
+       manner specified by section 6 of the GNU GPL for conveying
+       Corresponding Source.
+
+       1) Use a suitable shared library mechanism for linking with the
+       Library.  A suitable mechanism is one that (a) uses at run time
+       a copy of the Library already present on the user's computer
+       system, and (b) will operate properly with a modified version
+       of the Library that is interface-compatible with the Linked
+       Version.
+
+   e) Provide Installation Information, but only if you would otherwise
+   be required to provide such information under section 6 of the
+   GNU GPL, and only to the extent that such information is
+   necessary to install and execute a modified version of the
+   Combined Work produced by recombining or relinking the
+   Application with a modified version of the Linked Version. (If
+   you use option 4d0, the Installation Information must accompany
+   the Minimal Corresponding Source and Corresponding Application
+   Code. If you use option 4d1, you must provide the Installation
+   Information in the manner specified by section 6 of the GNU GPL
+   for conveying Corresponding Source.)
+
+  5. Combined Libraries.
+
+  You may place library facilities that are a work based on the
+Library side by side in a single library together with other library
+facilities that are not Applications and are not covered by this
+License, and convey such a combined library under terms of your
+choice, if you do both of the following:
+
+   a) Accompany the combined library with a copy of the same work based
+   on the Library, uncombined with any other library facilities,
+   conveyed under the terms of this License.
+
+   b) Give prominent notice with the combined library that part of it
+   is a work based on the Library, and explaining where to find the
+   accompanying uncombined form of the same work.
+
+  6. Revised Versions of the GNU Lesser General Public License.
+
+  The Free Software Foundation may publish revised and/or new versions
+of the GNU Lesser General Public License from time to time. Such new
+versions will be similar in spirit to the present version, but may
+differ in detail to address new problems or concerns.
+
+  Each version is given a distinguishing version number. If the
+Library as you received it specifies that a certain numbered version
+of the GNU Lesser General Public License "or any later version"
+applies to it, you have the option of following the terms and
+conditions either of that published version or of any later version
+published by the Free Software Foundation. If the Library as you
+received it does not specify a version number of the GNU Lesser
+General Public License, you may choose any version of the GNU Lesser
+General Public License ever published by the Free Software Foundation.
+
+  If the Library as you received it specifies that a proxy can decide
+whether future versions of the GNU Lesser General Public License shall
+apply, that proxy's public statement of acceptance of any version is
+permanent authorization for you to choose that version for the
+Library.
+"""
+
+try:
+    from embedded_licenses import BUILD_VERSIONS, BUILD_NOTICES, MISSING_NOTICES
+except ImportError:
+    BUILD_VERSIONS, BUILD_NOTICES, MISSING_NOTICES = {}, {}, []
+
+
+def license_sections():
+    """Use actual installed package metadata; use collected notices in frozen builds."""
+    from importlib import metadata
+    overview = [APP_NAME + " v" + APP_VERSION, "Project license: BSD-3-Clause", "Project: " + PROJECT_URL,
+        "Uses pyte (GNU LGPL v3) and wcwidth (MIT). Python and Tcl/Tk have their own licenses.",
+        "PyInstaller is an optional build tool; its bundling exception does not replace dependency licenses.",
+        "Original source, notices and instructions for rebuilding with a modified pyte: " + PROJECT_URL,
+        "A public binary release must also provide the exact corresponding source and other required materials. See THIRD_PARTY_NOTICES.md."]
+    if BUILD_VERSIONS:
+        overview.append("Build versions: " + ", ".join(f"{name} {ver}" for name, ver in BUILD_VERSIONS.items()))
+    if MISSING_NOTICES:
+        overview.append("INCOMPLETE BUILD NOTICES: " + "; ".join(MISSING_NOTICES))
+    if not BUILD_NOTICES:
+        overview.append("Source run or build without collected notices. Some native runtime notices may be absent. Run prepare_licenses.py before building a release.")
+    sections = {"Overview": "\n\n".join(overview), "Project — BSD-3-Clause": PROJECT_LICENSE,
+                "GNU LGPL v3 (pyte)": LGPL_LICENSE, "GNU GPL v3": GPL_LICENSE}
+    sections.update(BUILD_NOTICES)
+    if not BUILD_NOTICES:
+        for name in ("pyte", "wcwidth"):
+            try:
+                dist = metadata.distribution(name)
+                for f in dist.files or []:
+                    if any(w in f.name.lower() for w in ("license", "licence", "copying", "copyright", "authors", "notice")):
+                        path = dist.locate_file(f)
+                        if path.is_file():
+                            sections[f"{name} {dist.version} / {f}"] = path.read_text(encoding="utf-8", errors="replace")
+            except (metadata.PackageNotFoundError, OSError):
+                pass
+    return sections
+
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('PuTTY / Vim - Color Replay v28'); root.geometry('1100x750')
+        self.root = root; root.title('Terminal Log Replayer v29'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -766,7 +1680,7 @@ class App:
         self.query=tk.StringVar(); self.search_mode=tk.StringVar(value='raw'); self.search_regex=tk.BooleanVar(value=False); self.search_case=tk.BooleanVar(value=False); self.fast_proc=None; self.fast_folder=None; self.plain_folder=None; self.last_fast_hit=None; self.geometry_label=tk.StringVar(value='237 x 64')
         controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
         self.icons={name:self.transport_icon(name) for name in ('rewind','prev','play','pause','next','forward','stop','info')}
-        for name, action, hint in [('rewind',lambda:self.step_units(-int(self.fine_step.get())),'Cofnij krok Shift; Shift+klik: 100 klatek'),('prev',lambda:self.step_units(-1),'Cofnij znak; Shift+klik: poprzednia klatka'),('play',self.toggle,'Odtwarzaj / pauza'),('next',lambda:self.step_units(1),'Dalej znak; Shift+klik: nastepna klatka'),('forward',lambda:self.step_units(int(self.fine_step.get())),'Dalej krok Shift; Shift+klik: 100 klatek'),('stop',self.stop,'Stop / przerwij analize')]:
+        for name, action, hint in [('rewind',lambda:self.step_units(-int(self.fine_step.get())),'Step backward; Shift+click: 100 frames'),('prev',lambda:self.step_units(-1),'Previous stream unit; Shift+click: previous frame'),('play',self.toggle,'Play / pause'),('next',lambda:self.step_units(1),'Next stream unit; Shift+click: next frame'),('forward',lambda:self.step_units(int(self.fine_step.get())),'Step forward; Shift+click: 100 frames'),('stop',self.stop,'Stop / cancel analysis')]:
             btn=ttk.Button(controls,image=self.icons[name],command=action,style="Transport.TButton")
             if name in ("rewind","prev","next","forward"):
                 delta={"rewind":-100,"prev":-1,"next":1,"forward":100}[name]
@@ -774,51 +1688,54 @@ class App:
                 btn.bind("<Shift-ButtonRelease-1>",lambda e:"break")
             if name=='play': self.play_button=btn
             btn.pack(side='left',padx=2); self.bind_hint(btn,lambda h=hint:h)
-        ttk.Label(controls,text='Znaki/s').pack(side='left',padx=(12,4)); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000','10000','50000'],width=5,state='readonly').pack(side='left')
+        ttk.Label(controls,text='Units/s').pack(side='left',padx=(12,4)); ttk.Combobox(controls,textvariable=self.speed,values=['1','2','5','10','25','50','100','250','500','1000','5000','10000','50000'],width=5,state='readonly').pack(side='left')
         info=ttk.Button(controls,image=self.icons['info'],command=self.info_dialog,style='Transport.TButton'); info.pack(side='right'); self.bind_hint(info,self.info_text)
-        self.pos=ttk.Label(controls,text='Klatka: 0 / 0'); self.pos.pack(side='left',padx=12)
-        self.background_label=tk.StringVar(value='Tlo: -'); bg=ttk.Label(controls,textvariable=self.background_label); bg.pack(side='right',padx=6); self.bind_hint(bg,self.info_text)
+        self.pos=ttk.Label(controls,text='Frame: 0 / 0'); self.pos.pack(side='left',padx=12)
+        self.background_label=tk.StringVar(value='Background: -'); bg=ttk.Label(controls,textvariable=self.background_label); bg.pack(side='right',padx=6); self.bind_hint(bg,self.info_text)
         self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
         self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font='TkFixedFont',background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=terminal_font(root,10); self.text.configure(font=self.base_font); self.font_size=10; self.font_preference=""; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
-        self.status=tk.StringVar(value='Wybierz plik All session output. Ustaw oryginalny rozmiar terminala.'); root.after(80,self.poll)
+        self.status=tk.StringVar(value='Open an All session output log. Set the original terminal size.'); root.after(80,self.poll)
         self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.workers=tk.StringVar(value='2'); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
         self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
-        fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Plik',menu=fm)
-        fm.add_command(label='Otworz...',command=self.open,accelerator='Ctrl+O')
-        self.recent_menu=tk.Menu(fm,tearoff=False); fm.add_cascade(label='Ostatnie pliki',menu=self.recent_menu)
-        fm.add_command(label='Zamknij program',command=self.close)
-        bm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Zakladki',menu=bm)
-        bm.add_command(label='Dodaj zakladke...',command=self.add_bookmark,accelerator='Ctrl+B')
-        bm.add_command(label='Zarzadzaj zakladkami...',command=self.bookmarks)
-        fm.insert_command(2,label='Zapisz ekran...',command=self.save,accelerator='Ctrl+S')
-        fm.insert_command(3,label='Kopiuj ekran',command=self.copy)
-        fm.insert_command(4,label='Kopiuj zaznaczenie',command=self.copy_selection,accelerator='Ctrl+C')
-        sm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Szukaj',menu=sm)
-        sm.add_command(label='Szukaj tekstu...',command=self.find_dialog,accelerator='Ctrl+F')
-        sm.add_command(label='Nastepne wystapienie',command=lambda:self.search(1),accelerator='F3')
-        sm.add_command(label='Poprzednie wystapienie',command=lambda:self.search(-1),accelerator='Shift+F3')
-        sm.add_command(label='Ostatni wynik wyszukiwania',command=lambda:messagebox.showinfo('Szukaj',self.search_summary or 'Nie wyszukiwano tekstu.',parent=self.root))
-        vm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Widok',menu=vm)
-        tm=tk.Menu(vm,tearoff=False); vm.add_cascade(label='Motyw terminala',menu=tm)
+        fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='File',menu=fm)
+        fm.add_command(label='Open...',command=self.open,accelerator='Ctrl+O')
+        self.recent_menu=tk.Menu(fm,tearoff=False); fm.add_cascade(label='Recent files',menu=self.recent_menu)
+        fm.add_command(label='Exit',command=self.close)
+        bm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Bookmarks',menu=bm)
+        bm.add_command(label='Add bookmark...',command=self.add_bookmark,accelerator='Ctrl+B')
+        bm.add_command(label='Manage bookmarks...',command=self.bookmarks)
+        fm.insert_command(2,label='Save screen...',command=self.save,accelerator='Ctrl+S')
+        fm.insert_command(3,label='Copy screen',command=self.copy)
+        fm.insert_command(4,label='Copy selection',command=self.copy_selection,accelerator='Ctrl+C')
+        sm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Search',menu=sm)
+        sm.add_command(label='Find text...',command=self.find_dialog,accelerator='Ctrl+F')
+        sm.add_command(label='Find next',command=lambda:self.search(1),accelerator='F3')
+        sm.add_command(label='Find previous',command=lambda:self.search(-1),accelerator='Shift+F3')
+        sm.add_command(label='Last search result',command=lambda:messagebox.showinfo('Search',self.search_summary or 'No search performed.',parent=self.root))
+        vm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='View',menu=vm)
+        tm=tk.Menu(vm,tearoff=False); vm.add_cascade(label='Terminal theme',menu=tm)
         for name in THEMES: tm.add_radiobutton(label=name,variable=self.theme,value=name,command=self.apply_theme)
-        vm.add_checkbutton(label='Korekcja kontrastu',variable=self.contrast,command=self.apply_theme)
-        vm.add_command(label='Czcionka terminala...',command=self.font_dialog)
-        vm.add_command(label='Wieksza czcionka',command=lambda:self.zoom(1),accelerator='Ctrl++')
-        vm.add_command(label='Mniejsza czcionka',command=lambda:self.zoom(-1),accelerator='Ctrl+-')
-        vm.add_command(label='Lewy gorny rog',command=self.home_view)
-        em=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Ustawienia',menu=em)
-        em.add_command(label='Terminal i dekodowanie...',command=self.terminal_dialog)
-        em.add_command(label='Przeladuj z nowymi ustawieniami',command=self.reload,accelerator='Ctrl+R')
-        em.add_checkbutton(label='Analiza w tle',variable=self.preload,command=self.toggle_background)
-        em.add_command(label='Wznow analize / ponow bledy',command=self.resume_background)
-        em.add_command(label='Ponow bledne fragmenty',command=self.retry_background)
-        em.add_command(label='Wstrzymaj analize w tle',command=self.pause_background)
-        em.add_command(label='Usun checkpointy',command=self.clear_checkpoints)
-        em.add_command(label='Zarzadzaj cache...',command=self.manage_cache)
-        fm.add_command(label='Wyczysc historie plikow',command=lambda:self.clear_history(False))
-        fm.add_command(label='Usun brakujace pliki z historii',command=lambda:self.clear_history(True))
+        vm.add_checkbutton(label='Contrast correction',variable=self.contrast,command=self.apply_theme)
+        vm.add_command(label='Terminal font...',command=self.font_dialog)
+        vm.add_command(label='Increase font size',command=lambda:self.zoom(1),accelerator='Ctrl++')
+        vm.add_command(label='Decrease font size',command=lambda:self.zoom(-1),accelerator='Ctrl+-')
+        vm.add_command(label='Reset scroll position',command=self.home_view)
+        em=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Settings',menu=em)
+        em.add_command(label='Terminal and decoding...',command=self.terminal_dialog)
+        em.add_command(label='Reload with new settings',command=self.reload,accelerator='Ctrl+R')
+        em.add_checkbutton(label='Background analysis',variable=self.preload,command=self.toggle_background)
+        em.add_command(label='Resume analysis / retry failures',command=self.resume_background)
+        em.add_command(label='Retry failed segments',command=self.retry_background)
+        em.add_command(label='Pause background analysis',command=self.pause_background)
+        em.add_command(label='Delete checkpoints',command=self.clear_checkpoints)
+        em.add_command(label='Manage cache...',command=self.manage_cache)
+        fm.add_command(label='Clear recent files',command=lambda:self.clear_history(False))
+        fm.add_command(label='Remove missing files from history',command=lambda:self.clear_history(True))
+        hm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Help',menu=hm)
+        hm.add_command(label='About...',command=self.about_dialog)
+        hm.add_command(label='Licenses...',command=self.licenses_dialog)
         root.bind('<Control-f>',lambda e:self.find_dialog()); root.bind('<F3>',lambda e:self.search(1)); root.bind('<Shift-F3>',lambda e:self.search(-1)); root.bind('<Control-s>',lambda e:self.save()); root.bind('<Control-plus>',lambda e:self.zoom(1)); root.bind('<Control-equal>',lambda e:self.zoom(1)); root.bind('<Control-minus>',lambda e:self.zoom(-1))
         root.bind('<Control-r>',lambda e:self.reload()); root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
         for key,delta in [('Left',-1),('Up',-1),('Right',1),('Down',1),('Prior',-100),('Next',100)]:
@@ -860,9 +1777,9 @@ class App:
                 deadline=time.monotonic()+0.018
                 while not self.eof and time.monotonic()<deadline:self.advance()
                 self.update_frame_counter()
-                if not self.busy:self.status.set(f'Analiza sekwencyjna (biezacy fragment): {self.scanned/max(1,self.total):.1%}' if not self.eof else 'Analiza zakonczona.')
+                if not self.busy:self.status.set(f'Sequential analysis (current segment): {self.scanned/max(1,self.total):.1%}' if not self.eof else 'Analysis complete.')
         except Exception as e:
-            self.preload_paused=True; self.parallel_error=str(e); self.status.set('Analiza w tle: '+str(e))
+            self.preload_paused=True; self.parallel_error=str(e); self.status.set('Background analysis: '+str(e))
         finally:self.root.after(50,self.preload_tick)
 
     def parallel_reset(self,keep_active=False):
@@ -1075,17 +1992,51 @@ class App:
         self.hide_tip(); self.tip=tk.Toplevel(self.root); self.tip.wm_overrideredirect(True)
         label=tk.Label(self.tip,text=value,justify='left',background='#ffffdc',foreground='#222222',relief='solid',borderwidth=1,padx=8,pady=5); label.pack(); self.tip.update_idletasks()
         x=max(0,min(event.x_root+8,self.root.winfo_screenwidth()-self.tip.winfo_reqwidth()-8)); self.tip.geometry(f'+{x}+{event.y_root+20}')
+    def about_dialog(self):
+        import webbrowser
+        win=tk.Toplevel(self.root); win.title('About '+APP_NAME); win.transient(self.root)
+        win.resizable(False,False)
+        body=ttk.Frame(win,padding=18); body.pack(fill='both',expand=True)
+        ttk.Label(body,text=APP_NAME, font=('TkDefaultFont',16,'bold')).pack(anchor='w')
+        ttk.Label(body,text='Version '+APP_VERSION+'  |  BSD-3-Clause').pack(anchor='w',pady=(3,12))
+        ttk.Label(body,text='Replay PuTTY terminal logs recorded with All session output.\nInspect and recover visible text locally.',justify='left').pack(anchor='w')
+        ttk.Label(body,text='Project initiator and tester: '+PROJECT_AUTHOR+'\nVibe-coded through iterative collaboration with ChatGPT.',justify='left').pack(anchor='w',pady=12)
+        ttk.Label(body,text='Independent project; not affiliated with PuTTY.\nUses pyte (LGPL v3) and wcwidth (MIT).',justify='left').pack(anchor='w')
+        link=ttk.Label(body,text=PROJECT_URL,foreground='#1d5ca4',cursor='hand2'); link.pack(anchor='w',pady=12)
+        link.bind('<Button-1>',lambda e:webbrowser.open(PROJECT_URL))
+        buttons=ttk.Frame(body); buttons.pack(fill='x')
+        ttk.Button(buttons,text='Copy repository URL',command=lambda:self.copy_text(PROJECT_URL)).pack(side='left')
+        ttk.Button(buttons,text='Licenses...',command=self.licenses_dialog).pack(side='left',padx=6)
+        ttk.Button(buttons,text='Close',command=win.destroy).pack(side='right')
+        win.bind('<Escape>',lambda e:win.destroy())
+
+    def licenses_dialog(self):
+        win=tk.Toplevel(self.root); win.title('Licenses and third-party notices'); win.geometry('850x580'); win.transient(self.root)
+        body=ttk.Frame(win,padding=10); body.pack(fill='both',expand=True)
+        sections=license_sections(); choice=tk.StringVar(value='Overview')
+        selector=ttk.Combobox(body,textvariable=choice,values=list(sections),state='readonly'); selector.pack(fill='x',pady=(0,8))
+        pane=ttk.Frame(body); pane.pack(fill='both',expand=True)
+        text=tk.Text(pane,wrap='word',font='TkFixedFont',padx=8,pady=8,undo=False)
+        sb=ttk.Scrollbar(pane,orient='vertical',command=text.yview); sb.pack(side='right',fill='y'); text.pack(side='left',fill='both',expand=True); text.configure(yscrollcommand=sb.set)
+        def show(event=None):
+            text.configure(state='normal'); text.delete('1.0','end'); text.insert('1.0',sections[choice.get()]); text.configure(state='disabled'); text.yview_moveto(0)
+        selector.bind('<<ComboboxSelected>>',show); show()
+        buttons=ttk.Frame(body); buttons.pack(fill='x',pady=(8,0))
+        ttk.Button(buttons,text='Copy notice',command=lambda:self.copy_text(sections[choice.get()])).pack(side='left')
+        ttk.Button(buttons,text='Close',command=win.destroy).pack(side='right')
+        win.bind('<Escape>',lambda e:win.destroy())
+
     def info_text(self):
         self.update_cache_label()
-        position='Brak logu' if not self.frames else f'Pozycja: {self.visible_offset()/max(1,self.total):.2%} ({self.visible_offset():,} B) | fragment od {self.positions[0]/max(1,self.total):.2%}'
+        position='No log open' if not self.frames else f'Position: {self.visible_offset()/max(1,self.total):.2%} ({self.visible_offset():,} B) | segment from {self.positions[0]/max(1,self.total):.2%}'
         extra=''
         if getattr(self,'parallel_folder',None):
             extra='\n'+self.background_details()
-            if getattr(self,'parallel_error',''):extra+='\nOstatni blad procesu: '+self.parallel_error
-            if getattr(self,'index_error',''):extra+='\nBlad indeksowania: '+self.index_error
+            if getattr(self,'parallel_error',''):extra+='\nLast worker error: '+self.parallel_error
+            if getattr(self,'index_error',''):extra+='\nIndexing error: '+self.index_error
         return position+'\n'+self.geometry_label.get()+'\n'+self.status.get()+'\n'+self.cache_label.get()+extra+('\n'+self.search_summary if self.search_summary else '')
     def info_dialog(self):
-        messagebox.showinfo('Informacje',self.info_text(),parent=self.root)
+        messagebox.showinfo('Information',self.info_text(),parent=self.root)
     def copy_text(self,value):
         if self.trim_copy.get(): value="\n".join(line.rstrip(" \t") for line in value.split("\n"))
         # WSLg clipboard bridge can corrupt Tk X11 selections. Transfer Unicode
@@ -1096,12 +2047,12 @@ class App:
                 cmd="$s=[Console]::In.ReadToEnd(); Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))) -ErrorAction Stop"
                 try:
                     subprocess.run([exe,'-NoProfile','-NonInteractive','-Command',cmd],input=base64.b64encode(value.encode('utf-8')),stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=8,check=True)
-                    self.status.set('Skopiowano do schowka Windows.'); return
+                    self.status.set('Copied to Windows clipboard.'); return
                 except (OSError,subprocess.SubprocessError): pass
         try:
             self.root.clipboard_clear(); self.root.clipboard_append(value,type='UTF8_STRING' if os.name=='posix' else 'STRING'); self.root.update_idletasks()
-            self.status.set('Skopiowano do schowka Tk.')
-        except tk.TclError as e:self.status.set('Blad schowka: '+str(e))
+            self.status.set('Copied to Tk clipboard.')
+        except tk.TclError as e:self.status.set('Clipboard error: '+str(e))
     def reload(self):
         if self.busy or not self.path:return
         self.playing=False; self.pending_terminal_settings=True; self.open(self.path,reload=True)
@@ -1188,15 +2139,15 @@ class App:
         clicked=self.axis_offset(event)
         failed=next((j for j in sorted(getattr(self,'parallel_failed',set())) if j[0]<=clicked<j[1] or clicked==self.total==j[1]),None)
         if failed:
-            menu.add_command(label='Ponow ten bledny fragment',command=lambda:self.retry_background(failed))
-            menu.add_command(label='Szczegoly bledu',command=lambda:messagebox.showinfo('Blad fragmentu',self.parallel_failure_details.get(failed,'Brak szczegolow.'),parent=self.root))
-        if getattr(self,'parallel_failed',set()):menu.add_command(label='Ponow wszystkie bledne fragmenty',command=self.retry_background)
+            menu.add_command(label='Retry this failed segment',command=lambda:self.retry_background(failed))
+            menu.add_command(label='Error details',command=lambda:messagebox.showinfo('Segment error',self.parallel_failure_details.get(failed,'No details available.'),parent=self.root))
+        if getattr(self,'parallel_failed',set()):menu.add_command(label='Retry all failed segments',command=self.retry_background)
         if failed or getattr(self,'parallel_failed',set()):menu.add_separator()
-        menu.add_command(label='Dodaj zakladke...',command=lambda:self.add_bookmark(offset),state='disabled' if self.busy else 'normal')
+        menu.add_command(label='Add bookmark...',command=lambda:self.add_bookmark(offset),state='disabled' if self.busy else 'normal')
         if b and not b.get('checkpoint'):
-            menu.add_command(label='Zmien nazwe...',command=lambda:self.edit_bookmark(b),state='disabled' if self.busy else 'normal')
-            menu.add_command(label='Usun zakladke',command=lambda:self.edit_bookmark(b,delete=True),state='disabled' if self.busy else 'normal')
-        menu.add_command(label='Przejdz tutaj',command=lambda:self.request('byte',offset),state='disabled' if self.busy else 'normal')
+            menu.add_command(label='Rename...',command=lambda:self.edit_bookmark(b),state='disabled' if self.busy else 'normal')
+            menu.add_command(label='Delete bookmark',command=lambda:self.edit_bookmark(b,delete=True),state='disabled' if self.busy else 'normal')
+        menu.add_command(label='Go here',command=lambda:self.request('byte',offset),state='disabled' if self.busy else 'normal')
         try:menu.tk_popup(event.x_root,event.y_root)
         finally:menu.grab_release()
         return 'break'
@@ -1206,10 +2157,10 @@ class App:
         items=self.settings['files'].get(self.path,{}).get('bookmarks',[])
         if b not in items:return
         if delete:
-            if not messagebox.askyesno('Zakladka',f"Usunac zakladke {b['name']}?",parent=self.root):return
+            if not messagebox.askyesno('Bookmark',f"Delete bookmark {b['name']}?",parent=self.root):return
             items.remove(b)
         else:
-            name=simpledialog.askstring('Zakladka','Nowa nazwa:',initialvalue=b['name'],parent=self.root)
+            name=simpledialog.askstring('Bookmark','New name:',initialvalue=b['name'],parent=self.root)
             if not name or not name.strip():return
             b['name']=name.strip()
         self.remember(); self.draw_markers()
@@ -1231,23 +2182,23 @@ class App:
             if plain is not None:
                 try:temporary+=(plain/'plain.bin').stat().st_size
                 except OSError:pass
-            self.cache_label.set(f'Cache sesji: {temporary/1048576:.2f} MiB | checkpointy (wszystkie logi): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | szare tlo = poza terminalem')
+            self.cache_label.set(f'Session cache: {temporary/1048576:.2f} MiB | checkpoints (all logs): {getattr(self,"disk_cache_bytes",0)/1048576:.2f} MiB | gray area = outside terminal')
         except OSError:pass
     def retry_background(self,job=None):
         count=retry_failed_segments(self,job)
         if not count:
-            self.status.set('Brak blednych fragmentow do ponowienia.'); return
+            self.status.set('No failed segments to retry.'); return
         self.preload.set(True); self.preload_paused=False; self.last_parallel_poll=-100
-        self.status.set(f'Zakolejkowano ponownie {count} blednych fragmentow.')
+        self.status.set(f'Requeued {count} failed segments.')
         self.draw_markers(); self.update_background_label()
     def resume_background(self):
         self.preload.set(True); self.preload_paused=False
         count=retry_failed_segments(self)
         self.index_error=''; self.last_parallel_poll=-100
         if not getattr(self,'parallel_failure_details',{}):self.parallel_error=''
-        self.status.set(f'Wznowiono analize; ponowienie {count} blednych fragmentow.' if count else 'Wznowiono analize w tle.')
+        self.status.set(f'Analysis resumed; retrying {count} failed segments.' if count else 'Background analysis resumed.')
     def pause_background(self):
-        self.preload_paused=True; self.parallel_pause(); self.status.set('Wstrzymano analize w tle.')
+        self.preload_paused=True; self.parallel_pause(); self.status.set('Background analysis paused.')
     def toggle_background(self):
         if self.preload.get():self.resume_background()
         else:self.pause_background()
@@ -1258,26 +2209,26 @@ class App:
     def find_dialog(self):
         if self.busy or not self.frames:return
         self.playing=False
-        win=tk.Toplevel(self.root); win.title('Szukaj tekstu'); win.transient(self.root); win.grab_set()
+        win=tk.Toplevel(self.root); win.title('Find text'); win.transient(self.root); win.grab_set()
         body=ttk.Frame(win,padding=14); body.pack(fill='both',expand=True)
         term=tk.StringVar(value=self.query.get()); mode=tk.StringVar(value=self.search_mode.get()); regex=tk.BooleanVar(value=self.search_regex.get()); case=tk.BooleanVar(value=self.search_case.get())
         entry=ttk.Entry(body,textvariable=term,width=58); entry.pack(fill='x',pady=(0,8)); entry.focus_set(); entry.selection_range(0,'end')
-        for value,label in [('raw','Surowy log (najszybszy)'),('plain','Log bez sekwencji ANSI (bez emulacji)'),('screen','Odtworzone ekrany terminala')]:
+        for value,label in [('raw','Raw log (fastest)'),('plain','ANSI-stripped log (no emulation)'),('screen','Reconstructed terminal screens')]:
             ttk.Radiobutton(body,text=label,variable=mode,value=value).pack(anchor='w')
-        ttk.Checkbutton(body,text='Wyrazenia regularne (Python re)',variable=regex).pack(anchor='w',pady=(8,0))
-        ttk.Checkbutton(body,text='Rozrozniaj wielkosc liter',variable=case).pack(anchor='w')
-        ttk.Label(body,text='Szybkie tryby: regex bajtowy (. i klasy = bajty), wielkosc liter: ASCII.\nEkrany: regex Unicode. Stop przerywa szybkie skanowanie.',justify='left').pack(anchor='w',pady=8)
+        ttk.Checkbutton(body,text='Regular expressions (Python re)',variable=regex).pack(anchor='w',pady=(8,0))
+        ttk.Checkbutton(body,text='Match case',variable=case).pack(anchor='w')
+        ttk.Label(body,text='Fast modes: byte regex (dot and classes match bytes), ASCII case matching.\nScreens: Unicode regex. Stop cancels fast searches.',justify='left').pack(anchor='w',pady=8)
         buttons=ttk.Frame(body); buttons.pack(fill='x')
         def go(direction,entire=False):
             if not term.get():return
             try:compile_search(term.get(),regex.get(),case.get(),None if mode.get()=='screen' else self.active_params['enc'])
-            except (re.error,UnicodeError,LookupError,ValueError,OverflowError) as e:messagebox.showerror('Szukaj',str(e),parent=win); return
+            except (re.error,UnicodeError,LookupError,ValueError,OverflowError) as e:messagebox.showerror('Search',str(e),parent=win); return
             self.query.set(term.get()); self.search_mode.set(mode.get()); self.search_regex.set(regex.get()); self.search_case.set(case.get()); self.last_fast_hit=None
             win.destroy(); self.search(direction,fresh=True,entire=entire)
-        ttk.Button(buttons,text='Wstecz',command=lambda:go(-1)).pack(side='left')
-        ttk.Button(buttons,text='Dalej',command=lambda:go(1),style='Accent.TButton').pack(side='left',padx=5)
-        ttk.Button(buttons,text='Anuluj',command=win.destroy).pack(side='right')
-        ttk.Button(body,text='Od poczatku logu',command=lambda:go(1,True)).pack(anchor='w',pady=(6,0))
+        ttk.Button(buttons,text='Backward',command=lambda:go(-1)).pack(side='left')
+        ttk.Button(buttons,text='Forward',command=lambda:go(1),style='Accent.TButton').pack(side='left',padx=5)
+        ttk.Button(buttons,text='Cancel',command=win.destroy).pack(side='right')
+        ttk.Button(body,text='From start of log',command=lambda:go(1,True)).pack(anchor='w',pady=(6,0))
         win.bind('<Return>',lambda e:go(1)); win.bind('<Escape>',lambda e:win.destroy())
 
     def cleanup_fast_search(self):
@@ -1298,21 +2249,21 @@ class App:
         if not fresh and previous and previous[0]==key and origin==previous[2]:
             start,end=previous[1:]; boundary=(end if end>start else end+1) if direction>0 else start
         if boundary>self.total:
-            self.search_summary='Nie znaleziono kolejnego wystapienia (koniec logu).'; messagebox.showinfo('Szukaj',self.search_summary,parent=self.root); return
+            self.search_summary='No further match (end of log).'; messagebox.showinfo('Search',self.search_summary,parent=self.root); return
         try:
             self.fast_folder=Path(tempfile.mkdtemp(prefix='search-',dir=DATA_DIR))
             if self.search_mode.get()=='plain' and self.plain_folder is None:self.plain_folder=Path(tempfile.mkdtemp(prefix='search-plain-',dir=DATA_DIR))
         except OSError as e:
-            self.cleanup_fast_search(); messagebox.showerror('Szukaj',str(e),parent=self.root); return
+            self.cleanup_fast_search(); messagebox.showerror('Search',str(e),parent=self.root); return
         self.fast_boundary=boundary; self.fast_direction=direction; self.fast_key=key; self.fast_prefix=self.search_regex.get() and direction<0
-        self.search_range=(boundary,boundary); self.search_summary='Wyszukiwanie w logu...'; self.cancel.clear(); self.busy=True; self.job=('fast-search',None)
+        self.search_range=(boundary,boundary); self.search_summary='Searching log...'; self.cancel.clear(); self.busy=True; self.job=('fast-search',None)
         args=dict(folder=str(self.fast_folder),path=self.path,signature=self.signature,term=self.query.get(),regex=self.search_regex.get(),case=self.search_case.get(),encoding=self.active_params['enc'],mode=self.search_mode.get(),boundary=boundary,direction=direction,plain_folder=str(self.plain_folder))
         try:
             job_file=self.fast_folder/'job.json'; job_file.write_text(json.dumps(args),encoding='utf-8')
             command=([sys.executable] if getattr(sys,'frozen',False) else [sys.executable,str(Path(__file__).resolve())])+['--search-worker',str(job_file)]
             self.fast_proc=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         except OSError as e:
-            self.cleanup_fast_search(); self.busy=False; messagebox.showerror('Szukaj',str(e),parent=self.root); return
+            self.cleanup_fast_search(); self.busy=False; messagebox.showerror('Search',str(e),parent=self.root); return
         self.root.after(25,self.poll_fast_search)
 
     def poll_fast_search(self):
@@ -1330,64 +2281,64 @@ class App:
             span=data.get('span'); boundary=self.fast_boundary; direction=self.fast_direction
             if cancelled:
                 if self.plain_folder is not None and not (self.plain_folder/'plain.json').exists():self.cleanup_plain_search()
-                self.search_summary='Przerwano wyszukiwanie. '+self.search_summary
-            elif data.get('error') or not data.get('done'):self.search_summary='Blad wyszukiwania: '+data.get('error','proces zakonczyl sie bez wyniku')
+                self.search_summary='Search cancelled. '+self.search_summary
+            elif data.get('error') or not data.get('done'):self.search_summary='Search error: '+data.get('error','worker exited without a result')
             else:
                 self.search_range=tuple(data['range'])
-                self.search_summary=('Znaleziono: bajty %s - %s. '%tuple(span) if span else 'Nie znaleziono tekstu. ')+f'Zakres wyszukiwania: {self.search_range[0]/max(1,self.total):.2%} - {self.search_range[1]/max(1,self.total):.2%} ({self.search_range[0]:,} - {self.search_range[1]:,} B).'
+                self.search_summary=('Match: bytes %s - %s. '%tuple(span) if span else 'No match found. ')+f'Search range: {self.search_range[0]/max(1,self.total):.2%} - {self.search_range[1]/max(1,self.total):.2%} ({self.search_range[0]:,} - {self.search_range[1]:,} B).'
                 if span:
                     self.last_fast_hit=(self.fast_key,span[0],span[1]); self.status.set(self.search_summary); self.draw_markers(); self.start_fine(span[1]); return
             self.status.set(self.search_summary); self.update_frame_counter(); self.draw_markers()
-            if not cancelled:messagebox.showinfo('Szukaj',self.search_summary,parent=self.root)
+            if not cancelled:messagebox.showinfo('Search',self.search_summary,parent=self.root)
             return
         offset=data.get('offset',0 if self.fast_prefix else self.fast_boundary); phase=data.get('phase','scan'); total=max(1,self.total)
         if phase=='strip':
-            label=f'Usuwanie ANSI: {offset/total:.1%}'; self.search_range=None
+            label=f'Stripping ANSI: {offset/total:.1%}'; self.search_range=None
         elif self.fast_direction>0:
             self.search_range=(self.fast_boundary,max(self.fast_boundary,offset))
-            label=f'Szukam od {self.fast_boundary/total:.1%}: '+('regex...' if self.search_regex.get() else f'{offset/total:.1%}')
+            label=f'Searching from {self.fast_boundary/total:.1%}: '+('regex...' if self.search_regex.get() else f'{offset/total:.1%}')
         elif self.fast_prefix:
-            self.search_range=(0,min(self.fast_boundary,offset)); label=f'Regex wstecz: 0 - {self.fast_boundary/total:.1%} (skanowanie...)'
+            self.search_range=(0,min(self.fast_boundary,offset)); label=f'Backward regex: 0 - {self.fast_boundary/total:.1%} (scanning...)'
         else:
-            self.search_range=(min(self.fast_boundary,offset),self.fast_boundary); label=f'Szukam wstecz od {self.fast_boundary/total:.1%}: {offset/total:.1%}'
+            self.search_range=(min(self.fast_boundary,offset),self.fast_boundary); label=f'Searching backward from {self.fast_boundary/total:.1%}: {offset/total:.1%}'
         self.search_summary=label; self.pos.configure(text=label); self.draw_markers(); self.root.after(50,self.poll_fast_search)
 
     def terminal_dialog(self):
         if self.busy:
-            messagebox.showinfo('Ustawienia','Najpierw zakoncz lub zatrzymaj biezaca analize.'); return
-        win=tk.Toplevel(self.root); win.title('Terminal i dekodowanie'); win.transient(self.root); win.grab_set(); win.resizable(False,False)
+            messagebox.showinfo('Settings','Finish or stop the current analysis first.'); return
+        win=tk.Toplevel(self.root); win.title('Terminal and decoding'); win.transient(self.root); win.grab_set(); win.resizable(False,False)
         body=ttk.Frame(win,padding=16); body.pack(fill='both',expand=True)
         ttk.Label(body,textvariable=self.geometry_label).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,10))
         variables={key:tk.StringVar(value=getattr(self,key).get()) for key in ('cols','rows','enc','batch')}
         auto=tk.BooleanVar(value=self.auto_geometry.get()); graphics=tk.BooleanVar(value=self.graphics.get())
-        ttk.Checkbutton(body,text='Automatyczny rozmiar (skanuj caly log)',variable=auto).grid(row=1,column=0,columnspan=2,sticky='w')
-        for row,(label,key) in enumerate([('Kolumny','cols'),('Wiersze','rows'),('Kodowanie','enc'),('Okres zapisu klatki (B)','batch')],2):
+        ttk.Checkbutton(body,text='Auto geometry (scan entire log)',variable=auto).grid(row=1,column=0,columnspan=2,sticky='w')
+        for row,(label,key) in enumerate([('Columns','cols'),('Rows','rows'),('Encoding','enc'),('Periodic frame interval (bytes)','batch')],2):
             ttk.Label(body,text=label).grid(row=row,column=0,sticky='w',pady=4,padx=(0,12))
             if key=='batch': widget=ttk.Combobox(body,textvariable=variables[key],values=['32','64','128','256','512','1024','4096','16384','65536'],state='readonly',width=16)
             else: widget=ttk.Entry(body,textvariable=variables[key],width=18)
             widget.grid(row=row,column=1,sticky='ew')
         ttk.Checkbutton(body,text='DEC graphics',variable=graphics).grid(row=6,column=0,columnspan=2,sticky='w')
         preload=tk.BooleanVar(value=self.preload.get()); vim=tk.BooleanVar(value=self.vim.get()); trim=tk.BooleanVar(value=self.trim_copy.get()); cp=tk.StringVar(value=self.checkpoints.get()); workers=tk.StringVar(value=self.workers.get())
-        ttk.Checkbutton(body,text='Analiza wyprzedzajaca w tle',variable=preload).grid(row=7,column=0,columnspan=2,sticky='w')
-        ttk.Checkbutton(body,text='Tryb Vim (pomijaj posrednie odswiezenia)',variable=vim).grid(row=8,column=0,columnspan=2,sticky='w')
-        ttk.Checkbutton(body,text='Usuwaj spacje z konca kopiowanych wierszy',variable=trim).grid(row=9,column=0,columnspan=2,sticky='w')
-        ttk.Label(body,text='Checkpointy (%)').grid(row=10,column=0,sticky='w')
+        ttk.Checkbutton(body,text='Background read-ahead',variable=preload).grid(row=7,column=0,columnspan=2,sticky='w')
+        ttk.Checkbutton(body,text='Vim mode (skip intermediate redraws)',variable=vim).grid(row=8,column=0,columnspan=2,sticky='w')
+        ttk.Checkbutton(body,text='Trim trailing whitespace when copying',variable=trim).grid(row=9,column=0,columnspan=2,sticky='w')
+        ttk.Label(body,text='Checkpoints (%)').grid(row=10,column=0,sticky='w')
         ttk.Combobox(body,textvariable=cp,values=['0','1','2','5','10'],state='readonly',width=16).grid(row=10,column=1,sticky='ew')
-        ttk.Label(body,text='Procesy rownolegle (0 = wylaczone)').grid(row=11,column=0,sticky='w')
+        ttk.Label(body,text='Parallel workers (0 = disabled)').grid(row=11,column=0,sticky='w')
         ttk.Combobox(body,textvariable=workers,values=['0','2','4'],state='readonly',width=16).grid(row=11,column=1,sticky='ew')
         fine=tk.StringVar(value=self.fine_step.get())
-        ttk.Label(body,text='Krok Shift+strzalka (znaki)').grid(row=12,column=0,sticky='w')
+        ttk.Label(body,text='Shift+arrow step (units)').grid(row=12,column=0,sticky='w')
         ttk.Combobox(body,textvariable=fine,values=['1','2','4','8','16','32','64','128'],state='readonly',width=16).grid(row=12,column=1,sticky='ew')
         def apply():
             try:
                 c,r=int(variables['cols'].get()),int(variables['rows'].get()); codecs.lookup(variables['enc'].get())
-                if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
-            except Exception as e:messagebox.showerror('Ustawienia',str(e),parent=win);return
+                if not (10<=c<=500 and 5<=r<=200):raise ValueError('Size: 10-500 columns, 5-200 rows')
+            except Exception as e:messagebox.showerror('Settings',str(e),parent=win);return
             for key,var in variables.items():getattr(self,key).set(var.get())
             self.fine_step.set(fine.get()); self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.workers.set(workers.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
-            if self.path and messagebox.askyesno('Ustawienia','Przeladowac aktualny log z nowymi ustawieniami?',parent=self.root): self.reload()
-        ttk.Button(body,text='Anuluj',command=win.destroy).grid(row=13,column=0,sticky='e',padx=4)
-        ttk.Button(body,text='Zapisz',command=apply,style='Accent.TButton').grid(row=13,column=1,sticky='ew')
+            if self.path and messagebox.askyesno('Settings','Reload the current log with new settings?',parent=self.root): self.reload()
+        ttk.Button(body,text='Cancel',command=win.destroy).grid(row=13,column=0,sticky='e',padx=4)
+        ttk.Button(body,text='Save',command=apply,style='Accent.TButton').grid(row=13,column=1,sticky='ew')
     def restore_preferences(self):
         for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step','search_mode','search_regex','search_case'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
@@ -1416,7 +2367,7 @@ class App:
                     if k!=self.path: self.settings['files'][k]=v
                 if self.settings['recent']!=merged['recent']:
                     self.settings['recent']=merged['recent']; self.refresh_recent()
-        except OSError as e: self.status.set('Nie zapisano ustawien: '+str(e))
+        except OSError as e: self.status.set('Could not save settings: '+str(e))
     def autosave(self):
         self.remember(); self.root.after(10000,self.autosave)
     def cleanup_anchors(self):
@@ -1435,7 +2386,7 @@ class App:
     def add_bookmark(self,offset=None):
         if not self.path or not self.frames or self.busy:return
         self.playing=False
-        name=simpledialog.askstring('Zakladka','Nazwa:',parent=self.root)
+        name=simpledialog.askstring('Bookmark','Name:',parent=self.root)
         if not name or not name.strip():return
         self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[]).append({'name':name.strip(),'offset':self.visible_offset() if offset is None else max(0,min(self.total,int(offset)))})
         self.remember(); self.draw_markers()
@@ -1443,7 +2394,7 @@ class App:
         if not self.path or self.busy:return
         self.playing=False
         items=self.settings['files'].setdefault(self.path,{}).setdefault('bookmarks',[])
-        win=tk.Toplevel(self.root); win.title('Zakladki'); win.geometry('600x300'); win.transient(self.root); win.grab_set()
+        win=tk.Toplevel(self.root); win.title('Bookmarks'); win.geometry('600x300'); win.transient(self.root); win.grab_set()
         lb=tk.Listbox(win); lb.pack(fill='both',expand=True)
         def refresh():
             lb.delete(0,'end')
@@ -1455,13 +2406,13 @@ class App:
         def rename():
             i=selected()
             if i is not None:
-                name=simpledialog.askstring('Zakladka','Nowa nazwa:',initialvalue=items[i]['name'],parent=win)
+                name=simpledialog.askstring('Bookmark','New name:',initialvalue=items[i]['name'],parent=win)
                 if name and name.strip():items[i]['name']=name.strip(); refresh(); self.remember(); self.draw_markers()
         def delete():
             i=selected()
             if i is not None:items.pop(i); refresh(); self.remember(); self.draw_markers()
         bar=ttk.Frame(win); bar.pack(fill='x')
-        for label,fn in [('Przejdz',go),('Zmien nazwe',rename),('Usun',delete)]:ttk.Button(bar,text=label,command=fn).pack(side='left')
+        for label,fn in [('Go to',go),('Rename',rename),('Delete',delete)]:ttk.Button(bar,text=label,command=fn).pack(side='left')
         lb.bind('<Double-1>',lambda e:go()); refresh()
     def home_view(self):
         self.text.xview_moveto(0); self.text.yview_moveto(0)
@@ -1478,7 +2429,7 @@ class App:
 
     def font_dialog(self):
         self.playing=False
-        win=tk.Toplevel(self.root); win.title('Czcionka terminala'); win.transient(self.root)
+        win=tk.Toplevel(self.root); win.title('Terminal font'); win.transient(self.root)
         body=ttk.Frame(win,padding=12); body.pack(fill='both',expand=True)
         body.columnconfigure(1,weight=1)
         name=tk.StringVar(value=self.font_preference or 'Auto')
@@ -1489,22 +2440,22 @@ class App:
         for n in available:
             probe=tkfont.Font(root=self.root,family=n,size=self.font_size)
             if probe.metrics('fixed') and named_fixed_font(self.root,self.font_size,n): fixed.append(n)
-        ttk.Label(body,text='Nazwa czcionki').grid(row=0,column=0,sticky='w',padx=(0,8))
+        ttk.Label(body,text='Font family').grid(row=0,column=0,sticky='w',padx=(0,8))
         combo=ttk.Combobox(body,textvariable=name,values=['Auto']+fixed,width=32); combo.grid(row=0,column=1,sticky='ew')
-        ttk.Label(body,text='Rozmiar (6-30)').grid(row=1,column=0,sticky='w',pady=6)
+        ttk.Label(body,text='Size (6-30)').grid(row=1,column=0,sticky='w',pady=6)
         ttk.Spinbox(body,from_=6,to=30,textvariable=size,width=8).grid(row=1,column=1,sticky='w')
         preview_font=tkfont.Font(root=self.root,font=self.base_font)
-        preview=tk.Label(body,text='iiiiiiiiii | 0123456789\nWWWWWWWWWW | ABCDEFGHIJ\n    public class Matrix { }\n    | +-  Polish: '+chr(322)+chr(261)+chr(243),justify='left',anchor='w',font=preview_font,background='#111827',foreground='#eeeeee',padx=8,pady=8)
+        preview=tk.Label(body,text='iiiiiiiiii | 0123456789\nWWWWWWWWWW | ABCDEFGHIJ\n    public class Matrix { }\n    | +-  Unicode: '+chr(322)+chr(261)+chr(243),justify='left',anchor='w',font=preview_font,background='#111827',foreground='#eeeeee',padx=8,pady=8)
         preview.grid(row=2,column=0,columnspan=2,sticky='ew',pady=6)
         note=tk.StringVar(); ttk.Label(body,textvariable=note,wraplength=390).grid(row=3,column=0,columnspan=2,sticky='w')
         def validate(*args):
             try:
                 n=int(size.get()); requested=name.get().strip()
-                if not 6<=n<=30: raise ValueError('Rozmiar musi byc od 6 do 30.')
+                if not 6<=n<=30: raise ValueError('Size must be between 6 and 30.')
                 font=terminal_font(self.root,n) if requested.casefold()=='auto' else named_fixed_font(self.root,n,requested)
-                if font is None: raise ValueError('Czcionka niedostepna lub nie ma stalej szerokosci.')
+                if font is None: raise ValueError('Font unavailable or not fixed-width.')
                 preview_font.configure(family=font.actual('family'),size=n)
-                note.set('Uzywana: '+font.actual('family')+' | '+str(cell_width(font))+' px/znak')
+                note.set('Selected: '+font.actual('family')+' | '+str(cell_width(font))+' px/cell')
                 return n,'' if requested.casefold()=='auto' else font.actual('family')
             except (ValueError,tk.TclError) as e:
                 note.set(str(e)); return None
@@ -1514,8 +2465,8 @@ class App:
             self.set_terminal_font(*result); self.remember(); win.destroy()
         name.trace_add('write',validate); size.trace_add('write',validate)
         buttons=ttk.Frame(body); buttons.grid(row=4,column=0,columnspan=2,sticky='e',pady=(10,0))
-        ttk.Button(buttons,text='Anuluj',command=win.destroy).pack(side='left',padx=4)
-        ttk.Button(buttons,text='Zastosuj',command=apply).pack(side='left')
+        ttk.Button(buttons,text='Cancel',command=win.destroy).pack(side='left',padx=4)
+        ttk.Button(buttons,text='Apply',command=apply).pack(side='left')
         win.bind('<Escape>',lambda e:win.destroy()); win.bind('<Return>',lambda e:apply())
         validate(); win.grab_set(); combo.focus_set()
 
@@ -1557,7 +2508,7 @@ class App:
             if target==self.visible_offset():return
             self.start_fine(target)
         except Exception as e:
-            messagebox.showerror('Krok bajtowy',str(e),parent=self.root)
+            messagebox.showerror('Byte step',str(e),parent=self.root)
     def cached_rows_at(self,target):
         i=bisect.bisect_right(self.positions,target)-1
         if i>=0 and self.positions[i]==target and (target!=self.total or self.eof):
@@ -1583,7 +2534,7 @@ class App:
                 self.slider.set(target); self.render_rows(rows)
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
-                self.update_frame_counter(); self.status.set('Dokladny ekran z cache.')
+                self.update_frame_counter(); self.status.set('Exact screen from cache.')
                 if self.playing:self.schedule_play()
                 return
             if self.fine_replay is None:
@@ -1598,11 +2549,11 @@ class App:
             self.cancel.clear(); self.busy=True; self.job=('fine',self.fine_target)
             self.root.after(1,self.fine_work)
         except Exception as e:
-            self.busy=False; messagebox.showerror('Krok bajtowy',str(e),parent=self.root)
+            self.busy=False; messagebox.showerror('Byte step',str(e),parent=self.root)
     def fine_work(self):
         try:
             if self.cancel.is_set():
-                self.busy=False; self.playing=False; self.slider.set(self.visible_offset()); self.update_frame_counter(); self.status.set('Przerwano krok bajtowy.'); return
+                self.busy=False; self.playing=False; self.slider.set(self.visible_offset()); self.update_frame_counter(); self.status.set('Byte step cancelled.'); return
             now=time.monotonic()
             if self.fine_target-self.fine_replay.offset>262144 and now-getattr(self,'last_fine_recheck',0)>.25:
                 self.fine_replay.begin(self.fine_target); self.last_fine_recheck=now
@@ -1611,13 +2562,13 @@ class App:
                 self.busy=False; self.slider.set(self.fine_offset); self.render_rows(self.fine_rows)
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
-                self.update_frame_counter(); self.status.set('Podglad dokladny; klatki i checkpointy bez zmian.')
+                self.update_frame_counter(); self.status.set('Exact preview; frames and checkpoints unchanged.')
                 if self.playing:self.schedule_play()
             else:
-                self.pos.configure(text=f'Odtwarzanie do {self.fine_target:,} B: {self.fine_replay.offset:,} B')
+                self.pos.configure(text=f'Replaying to {self.fine_target:,} B: {self.fine_replay.offset:,} B')
                 self.root.after(1,self.fine_work)
         except Exception as e:
-            self.busy=False; self.playing=False; self.fine_replay=None; self.update_frame_counter(); messagebox.showerror('Krok bajtowy',str(e),parent=self.root)
+            self.busy=False; self.playing=False; self.fine_replay=None; self.update_frame_counter(); messagebox.showerror('Byte step',str(e),parent=self.root)
     def initial_directory(self):
         for path in ([self.path] if self.path else []) + self.settings.get('recent',[]):
             parent=os.path.dirname(path)
@@ -1625,12 +2576,12 @@ class App:
         return os.getcwd()
     def choose_log(self):
         self.playing=False
-        path=filedialog.askopenfilename(parent=self.root,title='Otworz log PuTTY',initialdir=self.initial_directory(),filetypes=[('Wszystkie pliki','*'),('Logi PuTTY','*.log'),('Pliki tekstowe','*.txt')])
+        path=filedialog.askopenfilename(parent=self.root,title='Open terminal log',initialdir=self.initial_directory(),filetypes=[('All files','*'),('PuTTY logs','*.log'),('Text files','*.txt')])
         if not path:return None
         try:size=human_size(os.path.getsize(path))
         except OSError as e:
-            messagebox.showerror('Plik',str(e),parent=self.root);return None
-        if messagebox.askokcancel('Otworz log',f'{os.path.basename(path)}\nRozmiar: {size}\n\nOtworzyc plik?',parent=self.root):return path
+            messagebox.showerror('File',str(e),parent=self.root);return None
+        if messagebox.askokcancel('Open log',f'{os.path.basename(path)}\nSize: {size}\n\nOpen file?',parent=self.root):return path
         return None
     def open(self,path=None,reload=False):
         if self.busy:return
@@ -1639,11 +2590,11 @@ class App:
         path=os.path.abspath(path); self.remember()
         try:
             st=os.stat(path); signature=[st.st_size,st.st_mtime_ns]
-        except OSError as e:messagebox.showerror('Plik',str(e));return
+        except OSError as e:messagebox.showerror('File',str(e));return
         rec=self.settings['files'].get(path,{})
         if rec.get('signature')!=signature: rec={}; self.settings['files'][path]=rec
         resume=rec.get('offset',0)
-        if resume and not reload and not messagebox.askyesno('Wznowienie','Wrocic do ostatniej pozycji?',parent=self.root):resume=0
+        if resume and not reload and not messagebox.askyesno('Resume','Return to the last position?',parent=self.root):resume=0
         for key,value in rec.get('params',{}).items():
             if key != 'vim' and not getattr(self,'pending_terminal_settings',False):getattr(self,key).set(value)
         try:
@@ -1652,14 +2603,14 @@ class App:
                 c,r,description,evidence=scan_geometry(path,c,r)
                 self.cols.set(str(c)); self.rows.set(str(r))
                 self.geometry_label.set(f'{c} x {r} | {description}')
-            else: self.geometry_label.set(f'{c} x {r} | recznie')
-            if not (10<=c<=500 and 5<=r<=200):raise ValueError('Rozmiar: 10-500 kolumn, 5-200 wierszy')
-        except Exception as e:messagebox.showerror('Ustawienia',str(e));return
+            else: self.geometry_label.set(f'{c} x {r} | manual')
+            if not (10<=c<=500 and 5<=r<=200):raise ValueError('Size: 10-500 columns, 5-200 rows')
+        except Exception as e:messagebox.showerror('Settings',str(e));return
         self.cleanup_plain_search(); self.parallel_reset(); self.cleanup_anchors(); self.anchor_folder=Path(tempfile.mkdtemp(prefix="anchors-",dir=DATA_DIR)); self.navigator=UnitNavigator(path,enc); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if getattr(self,"tokens",None) is not None:self.tokens.close()
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - PuTTY Color Replay v28')
+        self.root.title(os.path.basename(path)+' - Terminal Log Replayer v29')
         self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None; self.last_fast_hit=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
@@ -1667,7 +2618,7 @@ class App:
         self.frames=[]; self.positions=[]; self.frame_base=1; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
         self.block_size=int(self.batch.get()); self.anchor_slot=-1; self.cp_init(); self.parallel_plan(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
-        self.status.set('Log otwarty. Analiza na zadanie.'); self.resume_view=rec.get('view') if resume else None
+        self.status.set('Log opened. On-demand analysis.'); self.resume_view=rec.get('view') if resume else None
         if resume and rec.get('fine'):
             self.start_fine(resume)
         elif resume:self.request('byte',resume)
@@ -1692,15 +2643,15 @@ class App:
     def clear_checkpoints(self):
         if not self.path:return
         if self.busy:
-            messagebox.showinfo('Checkpointy','Najpierw zatrzymaj biezaca analize.'); return
+            messagebox.showinfo('Checkpoints','Stop the current analysis first.'); return
         import shutil
-        if messagebox.askyesno('Checkpointy','Usun punkty kontrolne aktualnego logu i ustawien?'):
+        if messagebox.askyesno('Checkpoints','Delete checkpoints for the current log and settings?'):
             self.parallel_reset(keep_active=True); self.fine_replay=None; shutil.rmtree(self.cp_dir,ignore_errors=True); self.checkpoint_offsets=[]; self.cp_next=1; self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers()
             self.preload_paused=False
-            self.status.set('Usunieto checkpointy. Zakladki pozostaly.')
-            if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpointy','Odbudowac checkpointy od poczatku logu?',parent=self.root): self.reload()
+            self.status.set('Checkpoints deleted. Bookmarks preserved.')
+            if self.path and not self.busy and self.preload.get() and messagebox.askyesno('Checkpoints','Rebuild checkpoints from the beginning of the log?',parent=self.root): self.reload()
     def clear_history(self,missing_only):
-        if not messagebox.askyesno('Historia','Usunac brakujace pliki z historii?' if missing_only else 'Wyczyscic liste ostatnich plikow?',parent=self.root):return
+        if not messagebox.askyesno('History','Remove missing files from history?' if missing_only else 'Clear the recent files list?',parent=self.root):return
         try:
             with data_lock(self.settings_path+'.lock'):
                 try: disk=json.loads(Path(self.settings_path).read_text(encoding='utf-8'))
@@ -1708,17 +2659,17 @@ class App:
                 disk['recent']=[p for p in disk.get('recent',[]) if os.path.isfile(p)] if missing_only else []
                 tmp=Path(self.settings_path+'.tmp'); tmp.write_text(json.dumps(disk,ensure_ascii=False,indent=2),encoding='utf-8'); os.replace(tmp,self.settings_path)
                 self.settings['recent']=disk['recent']; self.refresh_recent()
-        except (OSError,ValueError) as e:messagebox.showerror('Historia',str(e),parent=self.root)
+        except (OSError,ValueError) as e:messagebox.showerror('History',str(e),parent=self.root)
 
     def manage_cache(self):
         if self.busy:
-            messagebox.showinfo('Cache','Najpierw zatrzymaj analize.',parent=self.root); return
+            messagebox.showinfo('Cache','Stop analysis first.',parent=self.root); return
         self.stop(); self.pause_background()
-        win=tk.Toplevel(self.root); win.title('Zarzadzanie checkpointami'); win.geometry('920x410'); win.transient(self.root)
-        ttk.Label(win,text='Usuwanie dotyczy tylko checkpointow. Zamknij inne instancje przed czyszczeniem.').pack(anchor='w',padx=8,pady=8)
+        win=tk.Toplevel(self.root); win.title('Manage checkpoints'); win.geometry('920x410'); win.transient(self.root)
+        ttk.Label(win,text='Only checkpoints are deleted. Close other instances before cleaning.').pack(anchor='w',padx=8,pady=8)
         panel=ttk.Frame(win); panel.pack(fill='both',expand=True,padx=8)
         tree=ttk.Treeview(panel,columns=('name','size','date','count'),show='headings',selectmode='extended')
-        for k,title,width in [('name','Log / identyfikator cache',460),('size','Rozmiar',100),('date','Modyfikacja',150),('count','Punkty',70)]:
+        for k,title,width in [('name','Log / cache ID',460),('size','Size',100),('date','Modified',150),('count','Points',70)]:
             tree.heading(k,text=title); tree.column(k,width=width,stretch=k=='name')
         sy=ttk.Scrollbar(panel,orient='vertical',command=tree.yview); sy.pack(side='right',fill='y'); tree.configure(yscrollcommand=sy.set); tree.pack(fill='both',expand=True)
         summary=ttk.Label(win); summary.pack(anchor='w',padx=8,pady=4)
@@ -1736,18 +2687,18 @@ class App:
                 try:
                     files=[p for p in folder.glob('*.cp') if p.is_file()]; stats=[p.stat() for p in files]
                     size=sum(x.st_size for x in stats); stamp=max((x.st_mtime for x in stats),default=folder.stat().st_mtime)
-                    name=known.get(folder.name,'Nieznany: '+folder.name[:20])
+                    name=known.get(folder.name,'Unknown: '+folder.name[:20])
                     try:name=json.loads((folder/'owner.json').read_text(encoding='utf-8')).get('path',name)
                     except (OSError,ValueError):pass
-                    if folder==getattr(self,'cp_dir',None):name='[Aktywny] '+name
+                    if folder==getattr(self,'cp_dir',None):name='[Active] '+name
                     total+=size; entries[folder.name]=folder
                     tree.insert('', 'end',iid=folder.name,values=(name,human_size(size),time.strftime('%Y-%m-%d %H:%M',time.localtime(stamp)),len(files)))
                 except OSError:continue
-            summary.configure(text=f'Lacznie checkpointy: {human_size(total)} | katalogi: {len(entries)}')
+            summary.configure(text=f'Total checkpoints: {human_size(total)} | directories: {len(entries)}')
         def remove(all_items=False):
             ids=list(entries) if all_items else tree.selection()
             if not ids:return
-            if not messagebox.askyesno('Cache',f'Usunac {len(ids)} zestawow checkpointow? Logi i zakladki pozostana.',parent=win):return
+            if not messagebox.askyesno('Cache',f'Delete {len(ids)} checkpoint sets? Logs and bookmarks will be preserved.',parent=win):return
             failures=[]
             for key in ids:
                 try:shutil.rmtree(entries[key])
@@ -1755,10 +2706,10 @@ class App:
             self.last_cache_measure=-100; self.update_cache_label(); self.draw_markers(); refresh()
             if failures:messagebox.showerror('Cache','\n'.join(failures),parent=win)
         buttons=ttk.Frame(win); buttons.pack(fill='x',padx=8,pady=8)
-        ttk.Button(buttons,text='Usun zaznaczone',command=remove).pack(side='left')
-        ttk.Button(buttons,text='Usun wszystkie',command=lambda:remove(True)).pack(side='left',padx=4)
-        ttk.Button(buttons,text='Odswiez',command=refresh).pack(side='left')
-        ttk.Button(buttons,text='Zamknij',command=win.destroy).pack(side='right')
+        ttk.Button(buttons,text='Delete selected',command=remove).pack(side='left')
+        ttk.Button(buttons,text='Delete all',command=lambda:remove(True)).pack(side='left',padx=4)
+        ttk.Button(buttons,text='Refresh',command=refresh).pack(side='left')
+        ttk.Button(buttons,text='Close',command=win.destroy).pack(side='right')
         refresh(); win.grab_set()
 
     def maybe_checkpoint(self):
@@ -1867,37 +2818,37 @@ class App:
         total=max(1,self.total); report=getattr(self,'index_progress',{}); done=getattr(self,'index_done',False)
         indexed=self.total if done else int(report.get('offset',0))
         running=len(getattr(self,'parallel_running',{})); index=int(getattr(self,'index_proc',None) is not None)
-        ready=self.ready_bytes(); lines=[f'Gotowy cache: {ready:,} / {self.total:,} B ({ready/total:.1%})',
-            f'Indeks checkpointow: {indexed:,} / {self.total:,} B ({indexed/total:.1%}) | {len(getattr(self,"checkpoint_offsets",[]))} punktow',
-            f'Procesy: {running+index}/{self.workers.get()} (indeks {index}, klatki {running}) | gotowe zakresy: {len(getattr(self,"parallel_ready",{}))} | bledy: {len(getattr(self,"parallel_failed",{}))}']
+        ready=self.ready_bytes(); lines=[f'Ready cache: {ready:,} / {self.total:,} B ({ready/total:.1%})',
+            f'Checkpoint index: {indexed:,} / {self.total:,} B ({indexed/total:.1%}) | {len(getattr(self,"checkpoint_offsets",[]))} points',
+            f'Workers: {running+index}/{self.workers.get()} (index {index}, frames {running}) | ready ranges: {len(getattr(self,"parallel_ready",{}))} | errors: {len(getattr(self,"parallel_failed",{}))}']
         retries=getattr(self,'parallel_retry_counts',{}); due=getattr(self,'parallel_retry_due',{})
-        if retries:lines.append(f'Ponowienia: {len(due)} oczekuje; limit 2 automatyczne proby na fragment.')
-        if report.get('rate') is not None:lines.append(f'Indeks: {report["rate"]/1048576:.2f} MiB/s | ostatni raport {max(0,time.time()-report.get("time",time.time())):.1f} s temu')
+        if retries:lines.append(f'Retries: {len(due)} pending; up to 2 automatic retries per segment.')
+        if report.get('rate') is not None:lines.append(f'Index: {report["rate"]/1048576:.2f} MiB/s | last report {max(0,time.time()-report.get("time",time.time())):.1f} s ago')
         for (start,end),r in sorted(getattr(self,'parallel_progress',{}).items()):
-            off=r.get('offset',start); lines.append(f'Klatki {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {r.get("rate",0)/1048576:.2f} MiB/s | raport {max(0,time.time()-r.get("time",time.time())):.1f} s temu')
+            off=r.get('offset',start); lines.append(f'Frames {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {r.get("rate",0)/1048576:.2f} MiB/s | report {max(0,time.time()-r.get("time",time.time())):.1f} s ago')
         for (start,end),detail in sorted(getattr(self,'parallel_failure_details',{}).items()):
             job=(start,end); attempt=retries.get(job,0)
-            state=(f'ponowienie automatyczne {attempt}/2' if attempt else 'ponowienie reczne') if job in due or job in getattr(self,'parallel_running',{}) else 'wymaga recznego ponowienia'
-            lines.append(f'Blad zakresu {start/total:.1%}-{end/total:.1%} ({state}): {detail}')
+            state=(f'automatic retry {attempt}/2' if attempt else 'manual retry') if job in due or job in getattr(self,'parallel_running',{}) else 'manual retry required'
+            lines.append(f'Segment error {start/total:.1%}-{end/total:.1%} ({state}): {detail}')
         return '\n'.join(lines)
 
     def update_background_label(self):
-        if not self.path or not self.total:self.background_label.set('Tlo: -'); return
+        if not self.path or not self.total:self.background_label.set('Background: -'); return
         ready=self.ready_bytes()/self.total; report=getattr(self,'index_progress',{}); indexed=1. if getattr(self,'index_done',False) else report.get('offset',0)/self.total
         running=len(getattr(self,'parallel_running',{}))+int(getattr(self,'index_proc',None) is not None)
-        if not self.preload.get():label='Tlo: wyl.'
-        elif self.preload_paused:label='Tlo: pauza'
-        elif getattr(self,'index_error',''):label=f'Tlo: blad indeksu | gotowe {ready:.0%}'
-        elif getattr(self,'parallel_failed',set())-set(getattr(self,'parallel_retry_due',{})):label=f'Tlo: blad | gotowe {ready:.0%}'
-        elif getattr(self,'parallel_retry_due',{}) or any(j in getattr(self,'parallel_retry_counts',{}) for j in getattr(self,'parallel_running',{})):label=f'Tlo: ponawianie | gotowe {ready:.0%}'
-        elif ready>=1:label='Tlo: gotowe 100%'
-        elif not int(self.workers.get()):label=f'Tlo: {ready:.1%}'
+        if not self.preload.get():label='Background: off'
+        elif self.preload_paused:label='Background: paused'
+        elif getattr(self,'index_error',''):label=f'Background: index error | ready {ready:.0%}'
+        elif getattr(self,'parallel_failed',set())-set(getattr(self,'parallel_retry_due',{})):label=f'Background: error | ready {ready:.0%}'
+        elif getattr(self,'parallel_retry_due',{}) or any(j in getattr(self,'parallel_retry_counts',{}) for j in getattr(self,'parallel_running',{})):label=f'Background: retrying | ready {ready:.0%}'
+        elif ready>=1:label='Background: ready 100%'
+        elif not int(self.workers.get()):label=f'Background: {ready:.1%}'
         else:
-            label=(f'Indeks {indexed:.1%} | ' if self.cp_pct else '')+f'Cache {ready:.1%} | {running} proc.'
+            label=(f'Index {indexed:.1%} | ' if self.cp_pct else '')+f'Cache {ready:.1%} | {running} workers'
             stamps=[report.get('time',0) or getattr(self,'index_started',0)+time.time()-time.monotonic()] if getattr(self,'index_proc',None) is not None else []
             for j in getattr(self,'parallel_running',{}):
                 stamps.append(getattr(self,'parallel_progress',{}).get(j,{}).get('time',0) or getattr(self,'worker_started',{}).get(j,time.monotonic())+time.time()-time.monotonic())
-            if stamps and time.time()-max(stamps)>10:label+=' | brak postepu >10s'
+            if stamps and time.time()-max(stamps)>10:label+=' | no progress >10s'
         self.background_label.set(label)
 
     def poll(self):
@@ -1921,12 +2872,12 @@ class App:
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='search':
             self.show_search_progress(); return
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='fine':
-            self.pos.configure(text=f'Krok bajtowy: {self.fine_replay.offset:,} / {self.fine_target:,} B'); return
+            self.pos.configure(text=f'Byte step: {self.fine_replay.offset:,} / {self.fine_target:,} B'); return
         if getattr(self,'fine_offset',None) is not None:
-            offset=self.fine_offset; self.pos.configure(text=f'Bajt {offset:,} / {self.total:,} | {offset/max(1,self.total):.2%}'); return
+            offset=self.fine_offset; self.pos.configure(text=f'Byte {offset:,} / {self.total:,} | {offset/max(1,self.total):.2%}'); return
         base=self.frame_base
         last=max([base+len(self.frames)-1]+[v[0]['base']+len(v[0]['frames'])-1 for v in getattr(self,'parallel_ready',{}).values()])
-        label=f'Klatka {base+self.index:,} / {last:,}'
+        label=f'Frame {base+self.index:,} / {last:,}'
         self.pos.configure(text=label+f' | {self.positions[self.index]/max(1,self.total):.2%}')
     def show(self,i):
         if not self.frames:return
@@ -1984,12 +2935,12 @@ class App:
 
     def search_details(self):
         lo,hi=self.search_range; total=max(1,self.total)
-        return f'Zakres: {lo/total:.2%} - {hi/total:.2%} ({lo:,} - {hi:,} B); sprawdzono {self.search_count:,} klatek.'
+        return f'Range: {lo/total:.2%} - {hi/total:.2%} ({lo:,} - {hi:,} B); checked {self.search_count:,} frames.'
 
     def show_search_progress(self):
         lo,hi=self.search_range; total=max(1,self.total)
-        self.pos.configure(text=f'Szukam: {lo/total:.1%} - {hi/total:.1%} | {self.search_count:,} kl.')
-        self.search_summary='Wyszukiwanie w toku. '+self.search_details()+f' Stan analizy: {self.scanned/total:.2%}.'
+        self.pos.configure(text=f'Searching: {lo/total:.1%} - {hi/total:.1%} | {self.search_count:,} frames')
+        self.search_summary='Search in progress. '+self.search_details()+f' Analysis: {self.scanned/total:.2%}.'
         self.draw_markers()
 
     def search_one(self,term,direction):
@@ -2030,10 +2981,10 @@ class App:
         return False,None
 
     def finish_search(self,result,cancelled):
-        if cancelled:summary='Przerwano wyszukiwanie. '
-        elif result is None:summary='Nie znaleziono '+('tekstu' if self.search_fresh else 'kolejnego wystapienia')+' w przeszukanym zakresie. '
-        else:summary='Znaleziono tekst. '
-        self.search_summary=summary+self.search_details()+' Wyszukiwanie dotyczy zapisanych stanow ekranu.'
+        if cancelled:summary='Search cancelled. '
+        elif result is None:summary='No match for '+('text' if self.search_fresh else 'next occurrence')+' in the searched range. '
+        else:summary='Text found. '
+        self.search_summary=summary+self.search_details()+' Search covers saved screen states.'
         self.status.set(self.search_summary)
         if result is not None:self.show(result)
         else:
@@ -2048,7 +2999,7 @@ class App:
                 self.slider.set(pos); self.render_rows(self.fine_rows); self.update_frame_counter()
         self.draw_markers()
         if result is None and not cancelled:
-            messagebox.showinfo('Szukaj',self.search_summary,parent=self.root)
+            messagebox.showinfo('Search',self.search_summary,parent=self.root)
         self.search_origin_rows=None
 
     def work(self):
@@ -2097,21 +3048,21 @@ class App:
                 elif not cancelled:self.show(self.index)
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
-                self.status.set(('Przerwano. ' if cancelled else '')+f'Przetworzono {self.scanned/max(1,self.total):.1%} logu; {len(self.frames):,} klatek w cache.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
+                self.status.set(('Cancelled. ' if cancelled else '')+f'Processed {self.scanned/max(1,self.total):.1%} of log; {len(self.frames):,} frames cached.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
                 if self.playing:
                     if self.eof and self.index>=len(self.frames)-1:self.playing=False
                     else:self.schedule_play()
             else:
                 if kind=='search':self.show_search_progress()
-                else:self.status.set(f'Analiza na zadanie: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} klatek.')
+                else:self.status.set(f'On-demand analysis: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} frames.')
                 self.root.after(1,self.work)
         except Exception as e:
             self.busy=False; self.playing=False
             if kind=='search':
-                self.search_summary='Blad wyszukiwania: '+str(e)+' '+self.search_details()
+                self.search_summary='Search error: '+str(e)+' '+self.search_details()
                 self.fine_offset=self.search_origin; self.fine_rows=self.search_origin_rows; self.search_origin_rows=None
                 self.slider.set(self.fine_offset); self.render_rows(self.fine_rows); self.update_frame_counter()
-            messagebox.showerror('Blad',str(e),parent=self.root)
+            messagebox.showerror('Error',str(e),parent=self.root)
     def jump(self,n):
         if not self.busy and self.frames:
             self.playing=False
@@ -2143,7 +3094,7 @@ class App:
         if self.busy or not self.frames or not term:return
         self.playing=False
         try:term=compile_search(term,self.search_regex.get(),self.search_case.get(),None if self.search_mode.get()=='screen' else self.active_params['enc'])
-        except (re.error,UnicodeError,LookupError,ValueError,OverflowError) as e:messagebox.showerror('Szukaj',str(e),parent=self.root); return
+        except (re.error,UnicodeError,LookupError,ValueError,OverflowError) as e:messagebox.showerror('Search',str(e),parent=self.root); return
         if self.search_mode.get()!='screen':self.start_fast_search(direction,fresh,entire); return
         self.playing=False; self.search_origin=self.visible_offset(); self.search_origin_fine=self.fine_offset is not None
         self.search_origin_rows=self.fine_rows if self.search_origin_fine else self.styled_frame(self.index)
@@ -2155,12 +3106,12 @@ class App:
         if self.frames:self.copy_text(self.visible_text())
     def save(self):
         if not self.frames:return
-        path=filedialog.asksaveasfilename(initialdir=os.getcwd(),defaultextension='.txt',filetypes=[('Tekst','*.txt')]);
+        path=filedialog.asksaveasfilename(initialdir=os.getcwd(),defaultextension='.txt',filetypes=[('Text','*.txt')]);
         if path:
             try:
                 with open(path,'w',encoding='utf-8') as f:f.write(self.visible_text()+'\n')
-                self.status.set('Zapisano ekran.')
-            except OSError as e:messagebox.showerror('Blad',str(e))
+                self.status.set('Screen saved.')
+            except OSError as e:messagebox.showerror('Error',str(e))
 
 def validate_segment_meta(meta,job,file_size):
     start,end=job

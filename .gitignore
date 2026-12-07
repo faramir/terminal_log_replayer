@@ -21,3 +21,8 @@ dist/
 Thumbs.db
 
 .venv-win/
+
+# Build-specific collected license texts
+embedded_licenses.py
+
+.build-venv/
