@@ -1,0 +1,23 @@
+# Local sessions, including potentially confidential terminal content
+replay-data/
+.putty-replay.json
+*.log
+*.cp
+*.bundle
+# Python and build products
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
+*.exe
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+.venv-win/

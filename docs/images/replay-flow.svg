@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="360" viewBox="0 0 900 360" role="img" aria-labelledby="title desc">
+  <title id="title">How Terminal Log Replayer works</title>
+  <desc id="desc">A local PuTTY log is parsed by a terminal emulator, with checkpoints and frame rendering. A separate raw or ANSI-stripped search locates byte offsets. Both lead to an interactive replay display.</desc>
+  <defs><marker id="arrow" markerWidth="10" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#52677b"/></marker></defs>
+  <rect x="1" y="1" width="898" height="358" rx="12" fill="#f7f9fc" stroke="#d5dfe8"/>
+  <g font-family="Arial, sans-serif" fill="#203247">
+    <text x="26" y="37" font-size="20" font-weight="bold">From raw log to replayable screen</text>
+    <text x="26" y="60" font-size="13" fill="#52677b">All processing takes place on the local computer.</text>
+    <g stroke="#c2cfdc" stroke-width="1.3" fill="#ffffff">
+      <rect x="26" y="98" width="162" height="103" rx="7"/>
+      <rect x="242" y="91" width="196" height="119" rx="7"/>
+      <rect x="493" y="91" width="169" height="53" rx="7"/>
+      <rect x="493" y="157" width="169" height="53" rx="7"/>
+      <rect x="242" y="260" width="196" height="65" rx="7"/>
+      <rect x="493" y="260" width="169" height="65" rx="7"/>
+    </g>
+    <g font-size="15" font-weight="bold">
+      <text x="42" y="125">Raw PuTTY log</text>
+      <text x="258" y="117">Terminal emulator</text>
+      <text x="508" y="112">Checkpoints</text>
+      <text x="508" y="178">Screen snapshots</text>
+      <text x="258" y="284">Fast text / regex search</text>
+      <text x="508" y="284">Matched byte offset</text>
+    </g>
+    <g font-size="12.5" fill="#52677b">
+      <text x="42" y="149">All session output</text><text x="42" y="169">Text + ANSI controls</text>
+      <text x="258" y="142">Interpret cursor, colors</text><text x="258" y="160">and screen operations</text><text x="258" y="181">using pyte</text>
+      <text x="508" y="130">Resume state</text><text x="508" y="196">Temporary cache</text>
+      <text x="258" y="306">Raw or ANSI-stripped</text><text x="508" y="306">Seek and reconstruct</text>
+    </g>
+    <rect x="716" y="91" width="158" height="234" rx="8" fill="#14202f"/>
+    <text x="731" y="116" font-size="15" fill="#eef4fa" font-weight="bold">Replay view</text>
+    <g font-family="monospace" font-size="11.5"><text x="731" y="145" fill="#84aaff">class Demo:</text><text x="731" y="165" fill="#d5e0ea">  def run(self):</text><text x="731" y="185" fill="#91d49b">    return 42</text><text x="731" y="205" fill="#84aaff">~</text><text x="731" y="225" fill="#84aaff">~</text></g>
+    <rect x="731" y="254" width="128" height="5" rx="2" fill="#607185"/><rect x="731" y="254" width="79" height="5" rx="2" fill="#8ec4a0"/><circle cx="810" cy="256.5" r="5" fill="#e2e8ef"/>
+    <g font-size="12" fill="#d5e0ea"><text x="731" y="280">Seek / play / step</text><text x="731" y="298">Copy / export</text></g>
+  </g>
+  <g stroke="#52677b" stroke-width="1.8" fill="none" marker-end="url(#arrow)">
+    <path d="M188 148 H234"/><path d="M438 125 H485"/><path d="M438 183 H485"/><path d="M662 183 H708"/>
+    <path d="M662 118 H690 V150 H708"/><path d="M107 201 V292 H234"/><path d="M438 292 H485"/><path d="M662 292 H708"/>
+  </g>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="208" viewBox="0 0 900 208" role="img" aria-labelledby="title desc">
+  <title id="title">Timeline legend</title><desc id="desc">The timeline shows byte position, ready cache, rendering, retries, failures, checkpoints, bookmarks and the searched range.</desc>
+  <rect x="1" y="1" width="898" height="206" rx="12" fill="#f7f9fc" stroke="#d5dfe8"/>
+  <g font-family="Arial,sans-serif" fill="#203247">
+    <text x="25" y="30" font-size="20" font-weight="bold">Reading the byte timeline</text>
+    <text x="25" y="50" font-size="12" fill="#52677b">Illustrative segment states; actual positions depend on the log.</text>
+    <rect x="25" y="82" width="850" height="14" fill="#c5c5c5"/>
+    <rect x="25" y="82" width="260" height="14" fill="#839d85"/><rect x="285" y="82" width="145" height="14" fill="#d5ac70"/><rect x="430" y="82" width="105" height="14" fill="#efd7b0"/><rect x="535" y="82" width="110" height="14" fill="#ba5353"/>
+    <path d="M25 77 H645" stroke="#526f9b" stroke-width="3"/><path d="M185 101 H490" stroke="#9755a3" stroke-width="3"/>
+    <g fill="#a66b18" stroke="#70450e"><path d="M173 62 H187 V70 L180 78 L173 70 Z"/><path d="M563 62 H577 V70 L570 78 L563 70 Z"/></g>
+    <g fill="#526f9b"><path d="M165 107 l7 7 -7 7 -7 -7 Z"/><path d="M285 107 l7 7 -7 7 -7 -7 Z"/><path d="M430 107 l7 7 -7 7 -7 -7 Z"/><path d="M535 107 l7 7 -7 7 -7 -7 Z"/><path d="M645 107 l7 7 -7 7 -7 -7 Z"/></g>
+    <rect x="225" y="79" width="10" height="20" rx="2" fill="#354357" stroke="#ffffff"/>
+    <text x="25" y="133" font-size="11" fill="#52677b">0% / start</text><text x="875" y="133" text-anchor="end" font-size="11" fill="#52677b">100% / end</text>
+    <g font-size="13">
+      <rect x="25" y="149" width="13" height="13" rx="2" fill="#839d85"/><text x="46" y="160">Ready cache</text>
+      <rect x="193" y="149" width="13" height="13" rx="2" fill="#d5ac70"/><text x="214" y="160">Rendering</text>
+      <rect x="355" y="149" width="13" height="13" rx="2" fill="#efd7b0"/><text x="376" y="160">Retrying</text>
+      <rect x="517" y="149" width="13" height="13" rx="2" fill="#ba5353"/><text x="538" y="160">Failed segment</text>
+      <rect x="701" y="149" width="13" height="13" rx="2" fill="#c5c5c5"/><text x="722" y="160">Not rendered</text>
+      <path d="M25 182 H38" stroke="#526f9b" stroke-width="3"/><text x="46" y="186">Index progress</text>
+      <path d="M200 175 l7 7 -7 7 -7 -7 Z" fill="#526f9b"/><text x="214" y="186">Checkpoint</text>
+      <path d="M355 175 H368 V182 L361.5 189 L355 182 Z" fill="#a66b18"/><text x="376" y="186">Bookmark</text>
+      <path d="M517 182 H530" stroke="#9755a3" stroke-width="3"/><text x="538" y="186">Searched range</text>
+      <rect x="703" y="174" width="9" height="16" rx="2" fill="#354357"/><text x="722" y="186">Current position</text>
+    </g>
+  </g>
+</svg>
