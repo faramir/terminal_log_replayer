@@ -1,3 +1,29 @@
+[![Latest release](https://img.shields.io/github/v/release/faramir/terminal_log_replayer?sort=semver)](https://github.com/faramir/terminal_log_replayer/releases/latest)
+[![License](https://img.shields.io/github/license/faramir/terminal_log_replayer)](https://github.com/faramir/terminal_log_replayer/blob/main/LICENSE)
+![Python](https://img.shields.io/badge/Python-3.11%2B%20recommended-3776AB?logo=python&logoColor=white)
+![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-64748b)
+![Vibe coding](https://img.shields.io/badge/vibe%20coding-ChatGPT-412991)
+[![Downloads](https://img.shields.io/github/downloads/faramir/terminal_log_replayer/total)](https://github.com/faramir/terminal_log_replayer/releases)
+
+From lost source files to a terminal log replay application — an experiment in vibe coding with ChatGPT.
+
+Terminal Log Replayer reconstructs recorded PuTTY terminal sessions, including ANSI colors and Vim screens, with precise navigation, regex search, bookmarks, persistent checkpoints, and parallel background processing.
+
+The repository preserves the iterative development history, including mistakes, experiments, regressions, and improvements.
+
+Open source • BSD-3-Clause • Python • Windows & Linux
+
+## Download
+
+Prebuilt standalone executables are available for Windows and Linux.
+
+- **Windows:** Terminal-Log-Replayer.exe
+- **Linux:** Terminal-Log-Replayer
+
+[Download the latest release](https://github.com/faramir/terminal_log_replayer/releases/latest)
+
+No separate Python installation is required to run the prebuilt executables.
+
 # Terminal Log Replayer
 
 **Replay recorded terminal sessions, inspect past screens, and recover visible text.**
