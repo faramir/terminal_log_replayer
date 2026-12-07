@@ -3,8 +3,13 @@
 The project source code is offered under BSD-3-Clause (see `LICENSE`). This
 license does not replace the licenses of independently installed or bundled
 third-party components. No third-party library source or binary is vendored in
-this source repository. The following references are for the v28 application;
+this source repository. The following references are for the v29 application;
 the exact dependency inventory of any executable depends on its build.
+
+The v29 application also includes **Help → Licenses...**, which can display
+project and collected third-party license texts from inside the running
+program. That convenience does not replace the separate legal obligations of a
+public binary release.
 
 | Component | Role | License / authoritative notice |
 | --- | --- | --- |
@@ -74,8 +79,9 @@ For example (inside an activated virtual environment):
 ```sh
 python -m pip install --force-reinstall --no-deps ./modified-pyte
 python -m pip show pyte
+python prepare_licenses.py
 python -m PyInstaller --clean --noconfirm --onefile --windowed \
-  --copy-metadata pyte --name terminal-log-replayer putty_replay.py
+  --copy-metadata pyte --copy-metadata wcwidth --name terminal-log-replayer putty_replay.py
 ```
 
 On Windows run the equivalent command on one line. For the unmodified example
@@ -84,3 +90,11 @@ pyte==0.8.2` (on one line) obtains the published source distribution. For an
 actual release, preserve and supply the precise source used, rather than relying
 on the continued availability of an upstream download. Test the rebuilt program
 with the modified library before publishing binary packages.
+
+## In-application notices (v29)
+
+Help → Licenses displays the project license and GNU LGPL/GPL texts built into
+the script, plus original build-specific notices gathered by `prepare_licenses.py`.
+The generated module is bundled with the executable. Verify the actual packaged
+components and provide any additional required notices using `--extra NAME=PATH`.
+This feature does not replace the source/recombination obligations listed above.
