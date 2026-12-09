@@ -77,9 +77,13 @@ format.
 
 ## Screenshots
 
+The screenshots below show v29; the controls and terminal engine are retained, but v30 combines the timeline and slider into one track.
+
 ### Main window
 
 ![Main application window](docs/images/main-window.png)
+
+*Actual v29 screenshot*
 
 The main window shows the reconstructed terminal screen, transport controls,
 status/progress information, the timeline, and scrollbars. Bookmarks can also
