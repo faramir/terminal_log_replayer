@@ -387,6 +387,47 @@ def row_data(line, columns):
     if parts:runs.append((''.join(parts),prev))
     return runs
 
+class IndexRow(dict):
+    """Independent sparse copy of a pyte row (Char values are immutable)."""
+    def __init__(self,line,columns):
+        super().__init__(line); self.default=line.default; self.columns=columns; self.rendered=None
+    def __missing__(self,key):return self.default
+    def same(self,other):
+        return self.columns==other.columns and self.default==other.default and dict.__eq__(self,other)
+    def runs(self):
+        if self.rendered is None:
+            self.rendered=row_data(self,self.columns)
+        return self.rendered
+
+
+class IndexRows:
+    """Exact frame-change detection, without eagerly constructing all styled runs.
+
+    Compare identical sparse rows cheaply. For a different raw row, compare
+    the very same row_data output as the reference indexer; raw inequality
+    alone is NOT enough (e.g. explicit default cells). Once one rendered row
+    differs, the screen is known to have changed. Still copy every dirty row
+    so the next boundary is compared with the correct previous screen.
+    """
+    def __init__(self,screen):
+        self.rows=[IndexRow(screen.buffer[y],screen.columns) for y in range(screen.lines)]
+    def update(self,screen,full=False):
+        old=self.rows; resized=len(old)!=screen.lines; changed=resized
+        dirty=range(screen.lines) if full or resized else screen.dirty
+        rows=[None]*screen.lines if resized else old
+        for y in dirty:
+            if not 0<=y<screen.lines:continue
+            new=IndexRow(screen.buffer[y],screen.columns)
+            previous=old[y] if y<len(old) else None
+            if previous is not None and new.same(previous):
+                rows[y]=previous
+                continue
+            if not changed and new.runs()!=previous.runs():changed=True
+            rows[y]=new
+        self.rows=rows
+        return changed
+
+
 PALETTE={'black':'#000000','red':'#bb0000','green':'#00bb00','brown':'#bbbb00','yellow':'#bbbb00','blue':'#5555ff','magenta':'#bb00bb','cyan':'#00bbbb','white':'#dddddd','brightblack':'#777777','brightred':'#ff5555','brightgreen':'#55ff55','brightyellow':'#ffff55','brightblue':'#8888ff','brightmagenta':'#ff55ff','brightcyan':'#55ffff','brightwhite':'#ffffff'}
 def color(value,default):
     if value in PALETTE:return PALETTE[value]
@@ -737,9 +778,9 @@ def retry_failed_segments(app, job=None):
 
 
 APP_NAME = "Terminal Log Replayer"
-APP_VERSION = "29"
+APP_VERSION = "30"
 PROJECT_URL = "https://github.com/faramir/terminal_log_replayer"
-PROJECT_AUTHOR = "Marek Nowicki"
+PROJECT_AUTHOR = "faramir"
 
 PROJECT_LICENSE = """BSD 3-Clause License
 
@@ -1650,9 +1691,83 @@ def license_sections():
     return sections
 
 
+def available_cpus():
+    try:
+        return max(1,len(os.sched_getaffinity(0)))
+    except (AttributeError,OSError):
+        count=getattr(os,'process_cpu_count',os.cpu_count)()
+        return max(1,count or 1)
+
+
+def default_workers():
+    return min(64,max(1,available_cpus()-1))
+
+
+def validated_int(value,label,low,high):
+    try: number=int(value)
+    except (ValueError,TypeError): raise ValueError(f'{label}: enter an integer from {low} to {high}.') from None
+    if not low<=number<=high:raise ValueError(f'{label}: enter an integer from {low} to {high}.')
+    return number
+
+
+def worker_count(value):
+    return default_workers() if str(value).strip().lower()=='auto' else validated_int(value,'Parallel workers',0,64)
+
+
+def format_rate(rate):
+    if rate>=1048576:return f'{rate/1048576:.2f} MiB/s'
+    if rate>=1024:return f'{rate/1024:.1f} KiB/s'
+    return f'{rate:.0f} B/s'
+
+
+def timeline_state(app,offset):
+    """Classify by actual readable coverage, not worker progress alone."""
+    def contains(start,end):return start<=offset<end or offset==app.total==end
+    if app.frames and app.positions[0]<=offset<=app.scanned:return 'Ready foreground cache'
+    for a,b in getattr(app,'parallel_ready',{}):
+        if contains(a,b):return 'Verified ready segment'
+    for job in getattr(app,'parallel_failed',set()):
+        if contains(*job):
+            return 'Failed segment / retry pending' if job in getattr(app,'parallel_retry_due',{}) else 'Failed segment / manual retry required'
+    for job in getattr(app,'parallel_running',{}):
+        a,b=job
+        if contains(a,b):
+            report=getattr(app,'parallel_progress',{}).get(job,{})
+            stop=min(b,max(a,report.get('offset',a)))
+            state='Retrying' if job in getattr(app,'parallel_retry_counts',{}) else 'Rendering'
+            return f'{state}: {(stop-a)/max(1,b-a):.1%} of segment | ' + ('Reported progress, not yet readable' if offset<=stop and stop>a else 'Awaiting render')
+    for a,b in getattr(app,'parallel_jobs',[]):
+        if contains(a,b):return 'Queued for background rendering'
+    return 'Not rendered yet'
+
+
+class TimelineCanvas(tk.Canvas):
+    """One byte-addressed track: set() moves the thumb without triggering a seek."""
+    def __init__(self,parent,app):
+        super().__init__(parent,height=45,bg='#e5e5e5',highlightthickness=0,takefocus=True)
+        self.app=app; self.offset=0; self.drag_offset=None
+
+    def set(self,offset):
+        self.offset=max(0,min(self.app.total,int(offset)))
+        self.paint_playhead()
+
+    def get(self):
+        return self.offset if self.drag_offset is None else self.drag_offset
+
+    def paint_playhead(self):
+        self.delete('playhead')
+        if not self.app.path or not self.app.total:return
+        x=8+max(1,self.winfo_width()-16)*min(1,max(0,self.get()/self.app.total))
+        # Narrow contrasting stroke plus an open thumb outline keeps coverage visible.
+        self.create_line(x,17,x,31,fill='white',width=4,tags='playhead')
+        self.create_line(x,17,x,31,fill='#20252a',width=2,tags='playhead')
+        self.create_polygon(x-5,16,x+5,16,x,21,fill='#20252a',outline='white',tags='playhead')
+        self.tag_raise('playhead')
+
+
 class App:
     def __init__(self, root):
-        self.root = root; root.title('Terminal Log Replayer v29'); root.geometry('1100x750')
+        self.root = root; root.title('Terminal Log Replayer v30'); root.geometry('1100x750')
         DATA_DIR.mkdir(exist_ok=True, mode=0o700)
         self.settings_path=str(DATA_DIR/'settings.json'); self.path=None
         legacy=Path.home()/'.putty-replay.json'
@@ -1675,7 +1790,7 @@ class App:
         root.configure(background='#e5e5e5')
         root.option_add('*Menu.font', (tkfont.nametofont('TkDefaultFont',root=root).actual('family'),10))
         self.auto_geometry=tk.BooleanVar(value=True); self.cols=tk.StringVar(value='237'); self.rows=tk.StringVar(value='64'); self.enc=tk.StringVar(value='utf-8')
-        self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='256'); self.graphics=tk.BooleanVar(value=True)
+        self.speed=tk.StringVar(value='100'); self.batch=tk.StringVar(value='32768'); self.graphics=tk.BooleanVar(value=True)
         self.fine_step=tk.StringVar(value='16'); self.anchor_folder=None; self.navigator=None; self.play_fraction=0.0; self.play_timer=None; self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None
         self.query=tk.StringVar(); self.search_mode=tk.StringVar(value='raw'); self.search_regex=tk.BooleanVar(value=False); self.search_case=tk.BooleanVar(value=False); self.fast_proc=None; self.fast_folder=None; self.plain_folder=None; self.last_fast_hit=None; self.geometry_label=tk.StringVar(value='237 x 64')
         controls=ttk.Frame(root,padding=(10,8,10,3)); controls.pack(fill='x')
@@ -1692,11 +1807,16 @@ class App:
         info=ttk.Button(controls,image=self.icons['info'],command=self.info_dialog,style='Transport.TButton'); info.pack(side='right'); self.bind_hint(info,self.info_text)
         self.pos=ttk.Label(controls,text='Frame: 0 / 0'); self.pos.pack(side='left',padx=12)
         self.background_label=tk.StringVar(value='Background: -'); bg=ttk.Label(controls,textvariable=self.background_label); bg.pack(side='right',padx=6); self.bind_hint(bg,self.info_text)
-        self.slider=ttk.Scale(root,from_=0,to=1,command=self.slide); self.slider.pack(fill='x',padx=12,pady=(2,8)); self.updating=False; self.slider.bind('<ButtonRelease-1>', self.seek_release)
-        self.marker_bar=tk.Canvas(root,height=30,bg='#e5e5e5',highlightthickness=0); self.marker_bar.pack(fill='x',padx=12,before=self.slider); self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip()); self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu); self.tip=None; self.marker_pending=None; self.slider_pending=None; self.slider_double_active=False; self.slider.bind('<Double-Button-1>',self.slider_double); self.slider.bind('<Button-3>',self.slider_menu)
+        # A single canvas combines the cache coverage, markers and seek thumb.
+        self.marker_bar=TimelineCanvas(root,self); self.slider=self.marker_bar
+        self.marker_bar.pack(fill='x',padx=12,pady=(0,4)); self.updating=False
+        self.tip=None; self.marker_pending=None; self.timeline_press_x=None; self.timeline_drag=False; self.timeline_double=False
+        self.marker_bar.bind('<Configure>',lambda e:self.draw_markers()); self.marker_bar.bind('<Motion>',self.marker_hover); self.marker_bar.bind('<Leave>',lambda e:self.hide_tip())
+        self.marker_bar.bind('<Button-1>',self.marker_click); self.marker_bar.bind('<B1-Motion>',self.marker_drag); self.marker_bar.bind('<ButtonRelease-1>',self.marker_release)
+        self.marker_bar.bind('<Double-Button-1>',self.marker_double); self.marker_bar.bind('<Button-3>',self.marker_menu)
         pane=ttk.Frame(root); pane.pack(fill='both',expand=True,padx=8); self.text=tk.Text(pane,wrap='none',font='TkFixedFont',background='#111827',foreground='#e5e7eb',insertbackground='white',undo=False,borderwidth=1,relief='solid',highlightthickness=0,padx=0,pady=0); self.text.pack(side='left',fill='both',expand=True); sy=ttk.Scrollbar(pane,orient='vertical',command=self.text.yview); sy.pack(side='right',fill='y'); self.text.configure(yscrollcommand=sy.set); sx=ttk.Scrollbar(root,orient='horizontal',command=self.text.xview); sx.pack(fill='x',padx=8); self.text.configure(xscrollcommand=sx.set,state='disabled'); self.tags={}; self.fonts={}; self.base_font=terminal_font(root,10); self.text.configure(font=self.base_font); self.font_size=10; self.font_preference=""; self.reset_view=True; self.resume_view=None; self.text.tag_configure('hit',background='#fbbf24',foreground='black'); self.text.configure(exportselection=False,selectbackground='#537da4',selectforeground='white',inactiveselectbackground='#537da4'); self.text.bind('<Control-c>',self.copy_selection); self.text.bind('<Control-a>',self.select_screen); self.text.bind('<Button-1>',self.selection_start,add='+')
         self.status=tk.StringVar(value='Open an All session output log. Set the original terminal size.'); root.after(80,self.poll)
-        self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=False); self.workers=tk.StringVar(value='2'); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
+        self.cache_label=tk.StringVar(value='Cache: 0 B');  self.theme=tk.StringVar(value='Dark'); self.contrast=tk.BooleanVar(value=True); self.checkpoints=tk.StringVar(value='5'); self.vim=tk.BooleanVar(value=False); self.preload=tk.BooleanVar(value=True); self.workers=tk.StringVar(value='Auto'); self.preload_paused=False; self.trim_copy=tk.BooleanVar(value=True)
         self.restore_preferences(); self.apply_theme()
         self.menu=tk.Menu(root); root.config(menu=self.menu)
         fm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='File',menu=fm)
@@ -1736,6 +1856,7 @@ class App:
         hm=tk.Menu(self.menu,tearoff=False); self.menu.add_cascade(label='Help',menu=hm)
         hm.add_command(label='About...',command=self.about_dialog)
         hm.add_command(label='Licenses...',command=self.licenses_dialog)
+        hm.add_command(label='Timeline legend...',command=self.timeline_legend)
         root.bind('<Control-f>',lambda e:self.find_dialog()); root.bind('<F3>',lambda e:self.search(1)); root.bind('<Shift-F3>',lambda e:self.search(-1)); root.bind('<Control-s>',lambda e:self.save()); root.bind('<Control-plus>',lambda e:self.zoom(1)); root.bind('<Control-equal>',lambda e:self.zoom(1)); root.bind('<Control-minus>',lambda e:self.zoom(-1))
         root.bind('<Control-r>',lambda e:self.reload()); root.bind('<Control-o>',lambda e:self.open()); root.bind('<Control-b>',lambda e:self.add_bookmark())
         for key,delta in [('Left',-1),('Up',-1),('Right',1),('Down',1),('Prior',-100),('Next',100)]:
@@ -1772,7 +1893,7 @@ class App:
     def preload_tick(self):
         try:
             self.parallel_tick()
-            parallel=int(self.workers.get())>0 and not getattr(self,'index_error','')
+            parallel=worker_count(self.workers.get())>0 and not getattr(self,'index_error','')
             if self.preload.get() and not self.preload_paused and not parallel and (not self.busy or getattr(self,'job',(None,))[0] in ('fine','fast-search')) and self.source and not self.eof:
                 deadline=time.monotonic()+0.018
                 while not self.eof and time.monotonic()<deadline:self.advance()
@@ -1810,7 +1931,7 @@ class App:
         running.clear(); self.index_proc=None; self.parallel_progress={}; self.worker_started={}
 
     def parallel_plan(self):
-        if not self.path or not self.total or not self.preload.get() or self.preload_paused or not int(self.workers.get()):return
+        if not self.path or not self.total or not self.preload.get() or self.preload_paused or not worker_count(self.workers.get()):return
         if self.parallel_folder is None:
             self.parallel_folder=Path(tempfile.mkdtemp(prefix='parallel-',dir=DATA_DIR))
         self.checkpoint_offsets=sorted(int(p.stem) for p in self.cp_dir.glob('*.cp') if p.stem.isdigit()) if self.cp_pct else []
@@ -1819,7 +1940,7 @@ class App:
 
     def parallel_tick(self):
         if not getattr(self,'path',None) or not self.total:return
-        if not self.preload.get() or self.preload_paused or not int(self.workers.get()):
+        if not self.preload.get() or self.preload_paused or not worker_count(self.workers.get()):
             if getattr(self,'parallel_running',{}) or getattr(self,'index_proc',None) is not None:self.parallel_pause()
             return
         now=time.monotonic()
@@ -1889,7 +2010,7 @@ class App:
         self.parallel_plan()
         # The configured limit includes the indexer. A 2-process configuration
         # can index and render simultaneously; after indexing, both render.
-        slots=max(0,int(self.workers.get())-len(self.parallel_running)-int(self.index_proc is not None))
+        slots=max(0,worker_count(self.workers.get())-len(self.parallel_running)-int(self.index_proc is not None))
         # Retry the exact failed range, even if a new checkpoint now splits it.
         retries=[j for j,t in getattr(self,'parallel_retry_due',{}).items()
                  if t<=now and j in self.parallel_failed]
@@ -2061,42 +2182,88 @@ class App:
         c=self.marker_bar; c.delete('all'); w=max(1,c.winfo_width()); self.marker_items=[]
         if not self.path or not self.total:return
         left=8; span=max(1,w-16)
-        if self.frames:
-            a=left+span*self.positions[0]/self.total; b=left+span*min(self.scanned,self.total)/self.total
-            c.create_rectangle(left,8,w-8,14,fill='#c5c5c5',outline=''); c.create_rectangle(a,8,b,14,fill='#839d85',outline='')
+        def x(offset):return left+span*min(1,max(0,offset/self.total))
+        def rect(start,end,y0,y1,color):
+            if end>start:c.create_rectangle(x(start),y0,x(end),y1,fill=color,outline='')
+        rect(0,self.total,19,29,'#c5c5c5')
         for start,end in getattr(self,'parallel_running',{}):
-            if (start,end) in getattr(self,'parallel_retry_counts',{}):
-                c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#efd7b0',outline='')
+            rect(start,end,19,29,'#dbe4ee')
+            if (start,end) in getattr(self,'parallel_retry_counts',{}):rect(start,end,19,29,'#efd7b0')
         for (start,end),progress in getattr(self,'parallel_progress',{}).items():
             stop=min(end,max(start,progress.get('offset',start)))
-            if stop>start:c.create_rectangle(left+span*start/self.total,9,left+span*stop/self.total,13,fill='#d5ac70',outline='')
-        for start,end in getattr(self,'parallel_ready',{}):
-            c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#839d85',outline='')
-        for start,end in getattr(self,'parallel_failed',set()):
-            c.create_rectangle(left+span*start/self.total,8,left+span*end/self.total,14,fill='#ba5353',outline='')
+            rect(start,stop,19,29,'#d5ac70')
+        # Accepted or foreground frames take priority over tentative progress.
+        if self.frames:rect(self.positions[0],self.scanned,19,29,'#62996b')
+        for start,end in getattr(self,'parallel_ready',{}):rect(start,end,19,29,'#62996b')
+        # Errors use a separate lane, so they cannot hide readable coverage.
+        for start,end in getattr(self,'parallel_failed',set()):rect(start,end,30,33,'#ba5353')
         report=getattr(self,'index_progress',{})
-        if report:
-            offset=min(self.total,max(0,report.get('offset',0)))
-            c.create_line(left,5,left+span*offset/self.total,5,fill='#526f9b',width=2)
+        if report:c.create_line(left,15,x(report.get('offset',0)),15,fill='#526f9b',width=2)
         if self.search_range is not None:
-            lo,hi=self.search_range
-            c.create_line(left+span*lo/self.total,15,left+span*hi/self.total,15,fill='#9755a3',width=2)
+            lo,hi=self.search_range; c.create_line(x(lo),34,x(hi),34,fill='#9755a3',width=2)
         for b in self.settings['files'].get(self.path,{}).get('bookmarks',[]):
-            x=left+span*min(1,max(0,b['offset']/self.total)); c.create_polygon(x-5,1,x+5,1,x+5,8,x,16,x-5,8,fill='#a66b18',outline='#70450e'); self.marker_items.append((x,b))
-        if hasattr(self,'cp_dir'):
-            for offset in getattr(self,'checkpoint_offsets',[]):
-                x=left+span*min(1,max(0,offset/self.total)); c.create_polygon(x,17,x+5,23,x,29,x-5,23,fill='#526f9b',outline=''); self.marker_items.append((x,{'name':'Checkpoint','offset':offset,'checkpoint':True}))
+            bx=x(b['offset']); c.create_polygon(bx-5,1,bx+5,1,bx+5,8,bx,13,bx-5,8,fill='#a66b18',outline='#70450e'); self.marker_items.append((bx,b))
+        for offset in getattr(self,'checkpoint_offsets',[]):
+            bx=x(offset); c.create_polygon(bx,35,bx+4,39,bx,43,bx-4,39,fill='#526f9b',outline=''); self.marker_items.append((bx,{'name':'Saved emulator checkpoint','offset':offset,'checkpoint':True}))
+
+        c.paint_playhead()
+    def timeline_legend(self):
+        # Native Tk diagram: no extra image assets or dependencies.
+        win=tk.Toplevel(self.root); win.title('Timeline legend'); win.transient(self.root)
+        body=ttk.Frame(win,padding=12); body.pack(fill='both',expand=True)
+        ttk.Label(body,text='Timeline: cache coverage and navigation',font=('TkDefaultFont',11,'bold')).pack(anchor='w',pady=(0,8))
+        example=tk.Canvas(body,width=520,height=78,bg='#e5e5e5',highlightthickness=0)
+        example.pack(fill='x',pady=(0,8))
+        def diagram(event=None):
+            c=example; c.delete('all'); w=max(100,c.winfo_width()); left=10; span=w-20
+            x=lambda p:left+span*p
+            for a,b,color in [(0,.25,'#62996b'),(.25,.39,'#d5ac70'),(.39,.50,'#dbe4ee'),(.50,.62,'#c5c5c5'),(.62,.79,'#62996b'),(.79,.90,'#efd7b0'),(.90,1,'#c5c5c5')]:
+                c.create_rectangle(x(a),24,x(b),36,fill=color,outline='')
+            c.create_line(x(0),19,x(.83),19,fill='#526f9b',width=2)
+            c.create_line(x(.79),39,x(.90),39,fill='#ba5353',width=3)
+            c.create_line(x(.42),43,x(.57),43,fill='#9755a3',width=2)
+            for p in (.18,.70):
+                bx=x(p); c.create_polygon(bx-5,3,bx+5,3,bx+5,10,bx,15,bx-5,10,fill='#a66b18',outline='#70450e')
+            for p in (.25,.50,.79):
+                bx=x(p); c.create_polygon(bx,45,bx+4,49,bx,53,bx-4,49,fill='#526f9b',outline='')
+            bx=x(.33); c.create_line(bx,22,bx,38,fill='white',width=4); c.create_line(bx,22,bx,38,fill='#20252a',width=2)
+            c.create_polygon(bx-5,21,bx+5,21,bx,26,fill='#20252a',outline='white')
+            for i in range(5):
+                c.create_text(x(i/4),68,text=f'{i*25}%',anchor='w' if i==0 else 'e' if i==4 else 'center',fill='#292929')
+        example.bind('<Configure>',diagram)
+        entries=[('fill','#62996b','Green','Ready foreground cache or verified segment'),('fill','#d5ac70','Amber','Worker progress (not yet verified/readable)'),('fill','#dbe4ee','Pale blue','Worker assigned / starting'),('fill','#efd7b0','Pale amber','Retry in progress'),('fill','#c5c5c5','Gray','No rendered frames yet'),('line','#ba5353','Red line','Failed segment / retry pending'),('line','#526f9b','Blue line','Checkpoint indexing progress'),('line','#9755a3','Purple line','Search range'),('flag','#a66b18','Orange flag','User bookmark'),('diamond','#526f9b','Blue diamond','Saved emulator checkpoint'),('thumb','#20252a','Seek thumb','Current or requested byte position')]
+        table=ttk.Frame(body); table.pack(fill='x')
+        for row,(kind,color,name,meaning) in enumerate(entries):
+            icon=tk.Canvas(table,width=30,height=19,bg='#e5e5e5',highlightthickness=0); icon.grid(row=row,column=0,padx=(0,8),pady=1)
+            if kind=='fill':icon.create_rectangle(2,4,28,15,fill=color,outline='')
+            elif kind=='line':icon.create_line(2,9,28,9,fill=color,width=3)
+            elif kind=='flag':icon.create_polygon(10,2,20,2,20,9,15,15,10,9,fill=color,outline='#70450e')
+            elif kind=='diamond':icon.create_polygon(15,3,21,9,15,15,9,9,fill=color,outline='')
+            else:icon.create_line(15,3,15,16,fill=color,width=2); icon.create_polygon(10,2,20,2,15,7,fill=color,outline='')
+            ttk.Label(table,text=name).grid(row=row,column=1,sticky='w',padx=(0,12)); ttk.Label(table,text=meaning).grid(row=row,column=2,sticky='w')
+        ttk.Label(body,text='Click or drag the thumb to seek. Release to load the requested position.\nDouble-click to add a bookmark (or edit an existing flag). Right-click for actions.\nHover for details. Blue diamonds are persistent emulator states. Amber ranges may still need replay.',justify='left',wraplength=520).pack(anchor='w',pady=(10,8))
+        ttk.Button(body,text='Close',command=win.destroy).pack(anchor='e'); win.bind('<Escape>',lambda e:win.destroy())
+
+
     def nearest_marker(self,event):
-        items=[(x,b) for x,b in getattr(self,'marker_items',[]) if bool(b.get('checkpoint'))==(event.y>=17)]
+        items=[(x,b) for x,b in getattr(self,'marker_items',[]) if bool(b.get('checkpoint'))==(event.y>=35) and (event.y>=35 or event.y<=13)]
         return min(items,key=lambda item:abs(item[0]-event.x))[1] if items and min(abs(x-event.x) for x,b in items)<=7 else None
     def hide_tip(self):
         if self.tip is not None:self.tip.destroy(); self.tip=None
+        self.marker_tip_label=None; self.tip_bookmark=None
     def marker_hover(self,event):
+        if not self.path:return
         b=self.nearest_marker(event)
-        if b is None:self.hide_tip(); return
+        if b is None:
+            offset=self.axis_offset(event)
+            b={'name':timeline_state(self,offset),'offset':offset}
         if self.tip is not None and getattr(self,'tip_bookmark',None)==b:return
-        self.hide_tip(); self.tip_bookmark=b; self.tip=tk.Toplevel(self.root); self.tip.wm_overrideredirect(True); self.tip.geometry(f'+{event.x_root+12}+{event.y_root+18}')
-        tk.Label(self.tip,text=f"{b['name']}  |  {b['offset']/max(1,self.total):.2%}  |  {b['offset']:,} B",background='#ffffdc',foreground='#222222',relief='solid',borderwidth=1,padx=6,pady=4).pack()
+        if self.tip is None or not getattr(self,'marker_tip_label',None) or not self.marker_tip_label.winfo_exists():
+            self.hide_tip(); self.tip=tk.Toplevel(self.root); self.tip.wm_overrideredirect(True)
+            self.marker_tip_label=tk.Label(self.tip,background='#ffffdc',foreground='#222222',relief='solid',borderwidth=1,padx=6,pady=4); self.marker_tip_label.pack()
+        self.tip_bookmark=b
+        self.marker_tip_label.configure(text=f"{b['name']}  |  {b['offset']/max(1,self.total):.2%}  |  {b['offset']:,} B")
+        self.tip.geometry(f'+{event.x_root+12}+{event.y_root+18}')
     def axis_offset(self,event):
         w=event.widget.winfo_width()
         return round(self.total*min(1,max(0,(event.x-8)/max(1,w-16))))
@@ -2105,30 +2272,49 @@ class App:
             self.root.after_cancel(self.marker_pending); self.marker_pending=None
     def marker_click(self,event):
         self.cancel_marker_click()
-        if self.busy or not self.path:return
-        b=self.nearest_marker(event)
-        if b:
-            path=self.path
-            def go():
-                self.marker_pending=None
-                if self.path==path and not self.busy:
-                    self.hide_tip(); self.playing=False; self.request('byte',b['offset'])
+        if not self.path or self.busy:return 'break'
+        self.marker_bar.focus_set(); self.playing=False
+        self.timeline_double=False; self.timeline_drag=False; self.timeline_press_x=event.x
+        self.marker_bar.drag_offset=None
+        return 'break'
+
+
+    def marker_drag(self,event):
+        if self.busy or not self.path or self.timeline_press_x is None or self.timeline_double:return 'break'
+        if not self.timeline_drag and abs(event.x-self.timeline_press_x)<3:return 'break'
+        self.timeline_drag=True; self.cancel_marker_click(); self.hide_tip()
+        self.marker_bar.drag_offset=self.axis_offset(event); self.marker_bar.paint_playhead()
+        return 'break'
+
+
+    def marker_release(self,event):
+        if self.busy or not self.path or self.timeline_double or self.timeline_press_x is None:
+            self.timeline_double=False; self.timeline_press_x=None; self.timeline_drag=False; self.marker_bar.drag_offset=None; self.marker_bar.paint_playhead(); return 'break'
+        dragged=self.timeline_drag or abs(event.x-self.timeline_press_x)>=3
+        self.timeline_drag=False; self.timeline_press_x=None; self.marker_bar.drag_offset=None
+        b=None if dragged else self.nearest_marker(event)
+        target=b['offset'] if b else self.axis_offset(event)
+        self.cancel_marker_click(); self.hide_tip()
+        path=self.path
+        def go():
+            self.marker_pending=None
+            if self.path==path and not self.busy:self.request('byte',target)
+            elif self.path==path:self.marker_bar.set(self.visible_offset())
+        if dragged:
+            # Dragging only moves the thumb; a single seek is issued on release.
+            self.marker_bar.paint_playhead(); go()
+        else:
+            # A second press can still turn a click into bookmark editing.
             self.marker_pending=self.root.after(500,go)
+        return 'break'
     def marker_double(self,event):
         self.cancel_marker_click(); self.hide_tip()
+        self.timeline_double=True; self.timeline_press_x=None; self.timeline_drag=False; self.marker_bar.drag_offset=None; self.marker_bar.paint_playhead()
         if self.busy or not self.path:return 'break'
         b=self.nearest_marker(event)
         if b and not b.get('checkpoint'):self.edit_bookmark(b)
         else:self.add_bookmark(b['offset'] if b else self.axis_offset(event))
         return 'break'
-    def slider_double(self,event):
-        if self.slider_pending is not None:
-            self.root.after_cancel(self.slider_pending); self.slider_pending=None
-        self.slider_double_active=True
-        if not self.busy and self.path:self.add_bookmark(self.axis_offset(event))
-        return 'break'
-    def slider_menu(self,event):
-        return self.marker_menu(event,slider=True)
     def marker_menu(self,event,slider=False):
         self.cancel_marker_click(); self.hide_tip()
         if not self.path:return 'break'
@@ -2148,6 +2334,7 @@ class App:
             menu.add_command(label='Rename...',command=lambda:self.edit_bookmark(b),state='disabled' if self.busy else 'normal')
             menu.add_command(label='Delete bookmark',command=lambda:self.edit_bookmark(b,delete=True),state='disabled' if self.busy else 'normal')
         menu.add_command(label='Go here',command=lambda:self.request('byte',offset),state='disabled' if self.busy else 'normal')
+        menu.add_command(label='Timeline legend...',command=self.timeline_legend)
         try:menu.tk_popup(event.x_root,event.y_root)
         finally:menu.grab_release()
         return 'break'
@@ -2314,7 +2501,7 @@ class App:
         ttk.Checkbutton(body,text='Auto geometry (scan entire log)',variable=auto).grid(row=1,column=0,columnspan=2,sticky='w')
         for row,(label,key) in enumerate([('Columns','cols'),('Rows','rows'),('Encoding','enc'),('Periodic frame interval (bytes)','batch')],2):
             ttk.Label(body,text=label).grid(row=row,column=0,sticky='w',pady=4,padx=(0,12))
-            if key=='batch': widget=ttk.Combobox(body,textvariable=variables[key],values=['32','64','128','256','512','1024','4096','16384','65536'],state='readonly',width=16)
+            if key=='batch': widget=ttk.Combobox(body,textvariable=variables[key],values=['32','64','128','256','512','1024','2048','4096','8192','16384','32768','65536','131072'],state='readonly',width=16)
             else: widget=ttk.Entry(body,textvariable=variables[key],width=18)
             widget.grid(row=row,column=1,sticky='ew')
         ttk.Checkbutton(body,text='DEC graphics',variable=graphics).grid(row=6,column=0,columnspan=2,sticky='w')
@@ -2323,9 +2510,9 @@ class App:
         ttk.Checkbutton(body,text='Vim mode (skip intermediate redraws)',variable=vim).grid(row=8,column=0,columnspan=2,sticky='w')
         ttk.Checkbutton(body,text='Trim trailing whitespace when copying',variable=trim).grid(row=9,column=0,columnspan=2,sticky='w')
         ttk.Label(body,text='Checkpoints (%)').grid(row=10,column=0,sticky='w')
-        ttk.Combobox(body,textvariable=cp,values=['0','1','2','5','10'],state='readonly',width=16).grid(row=10,column=1,sticky='ew')
-        ttk.Label(body,text='Parallel workers (0 = disabled)').grid(row=11,column=0,sticky='w')
-        ttk.Combobox(body,textvariable=workers,values=['0','2','4'],state='readonly',width=16).grid(row=11,column=1,sticky='ew')
+        ttk.Combobox(body,textvariable=cp,values=['0','1','2','5','10'],state='normal',width=16).grid(row=10,column=1,sticky='ew')
+        ttk.Label(body,text=f'Parallel workers (Auto = {default_workers()} of {available_cpus()} CPUs; 0 = off)').grid(row=11,column=0,sticky='w')
+        ttk.Combobox(body,textvariable=workers,values=['Auto','0','1','2','4','7','8','16','32','64'],state='normal',width=16).grid(row=11,column=1,sticky='ew')
         fine=tk.StringVar(value=self.fine_step.get())
         ttk.Label(body,text='Shift+arrow step (units)').grid(row=12,column=0,sticky='w')
         ttk.Combobox(body,textvariable=fine,values=['1','2','4','8','16','32','64','128'],state='readonly',width=16).grid(row=12,column=1,sticky='ew')
@@ -2333,6 +2520,8 @@ class App:
             try:
                 c,r=int(variables['cols'].get()),int(variables['rows'].get()); codecs.lookup(variables['enc'].get())
                 if not (10<=c<=500 and 5<=r<=200):raise ValueError('Size: 10-500 columns, 5-200 rows')
+                worker_count(workers.get()); workers.set('Auto' if workers.get().strip().lower()=='auto' else str(int(workers.get())))
+                cp.set(str(validated_int(cp.get(),'Checkpoints (%)',0,100)))
             except Exception as e:messagebox.showerror('Settings',str(e),parent=win);return
             for key,var in variables.items():getattr(self,key).set(var.get())
             self.fine_step.set(fine.get()); self.auto_geometry.set(auto.get()); self.graphics.set(graphics.get()); self.vim.set(vim.get()); self.checkpoints.set(cp.get()); self.trim_copy.set(trim.get()); self.preload.set(preload.get()); self.workers.set(workers.get()); self.preload_paused=False; self.pending_terminal_settings=True; self.remember(); win.destroy()
@@ -2342,6 +2531,10 @@ class App:
     def restore_preferences(self):
         for key in ('cols','rows','enc','batch','speed','graphics','auto_geometry','theme','contrast','checkpoints','vim','preload','trim_copy','workers','fine_step','search_mode','search_regex','search_case'):
             if key in self.settings.get('prefs',{}): getattr(self,key).set(self.settings['prefs'][key])
+        try:worker_count(self.workers.get())
+        except ValueError:self.workers.set('Auto')
+        try:validated_int(self.checkpoints.get(),'Checkpoints (%)',0,100)
+        except ValueError:self.checkpoints.set('5')
         try:
             self.root.geometry(self.settings.get('geometry','1100x750'))
             self.font_preference=str(self.settings.get('font_family','') or '')
@@ -2565,7 +2758,7 @@ class App:
                 self.update_frame_counter(); self.status.set('Exact preview; frames and checkpoints unchanged.')
                 if self.playing:self.schedule_play()
             else:
-                self.pos.configure(text=f'Replaying to {self.fine_target:,} B: {self.fine_replay.offset:,} B')
+                self.pos.configure(text=f'Rebuilding emulator: {min(1,self.fine_replay.offset/max(1,self.fine_target)):.1%} | {human_size(self.fine_replay.offset)} / {human_size(self.fine_target)}')
                 self.root.after(1,self.fine_work)
         except Exception as e:
             self.busy=False; self.playing=False; self.fine_replay=None; self.update_frame_counter(); messagebox.showerror('Byte step',str(e),parent=self.root)
@@ -2606,18 +2799,19 @@ class App:
             else: self.geometry_label.set(f'{c} x {r} | manual')
             if not (10<=c<=500 and 5<=r<=200):raise ValueError('Size: 10-500 columns, 5-200 rows')
         except Exception as e:messagebox.showerror('Settings',str(e));return
+        self.cancel_marker_click(); self.hide_tip(); self.timeline_press_x=None; self.timeline_drag=False; self.timeline_double=False; self.marker_bar.drag_offset=None
         self.cleanup_plain_search(); self.parallel_reset(); self.cleanup_anchors(); self.anchor_folder=Path(tempfile.mkdtemp(prefix="anchors-",dir=DATA_DIR)); self.navigator=UnitNavigator(path,enc); self.pending_terminal_settings=False; self.playing=False; self.preload_paused=False; self.reset_view=True
         if getattr(self,"tokens",None) is not None:self.tokens.close()
         if self.source: self.source.close()
         if self.cache: self.cache.close()
-        self.root.title(os.path.basename(path)+' - Terminal Log Replayer v29')
+        self.root.title(os.path.basename(path)+' - Terminal Log Replayer v30')
         self.fine_replay=None; self.fine_rows=None; self.fine_offset=None; self.search_summary=''; self.search_range=None; self.last_fast_hit=None
         self.path=path; self.signature=signature; self.active_params={k:getattr(self,k).get() for k in ('cols','rows','enc','batch','graphics','auto_geometry','vim')}
         self.settings['recent']=[path]+[p for p in self.settings['recent'] if p!=path][:14]; self.refresh_recent()
         self.source=open(path,'rb'); self.cache=tempfile.TemporaryFile(dir=DATA_DIR); self.cache_shared=False; self.total=os.path.getsize(path)
         self.frames=[]; self.positions=[]; self.frame_base=1; self.index=0; self.scanned=0; self.eof=False; self.prev=None
         self.screen=Terminal(c,r); self.filter=Filter(); self.stream=pyte.Stream(self.screen); self.stream.use_utf8=not self.graphics.get(); self.decoder=codecs.getincrementaldecoder(enc)(errors='replace')
-        self.block_size=int(self.batch.get()); self.anchor_slot=-1; self.cp_init(); self.parallel_plan(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.slider.configure(to=max(1,self.total)); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
+        self.block_size=int(self.batch.get()); self.anchor_slot=-1; self.cp_init(); self.parallel_plan(); self.tokens=self.token_stream(); self.lines_cache=[[] for _ in range(r)]; self.first_render=True; self.play_clock=time.monotonic(); self.append_frame(0,[row_data(self.screen.buffer[y],c) for y in range(r)]); self.show(0)
         self.status.set('Log opened. On-demand analysis.'); self.resume_view=rec.get('view') if resume else None
         if resume and rec.get('fine'):
             self.start_fine(resume)
@@ -2714,7 +2908,7 @@ class App:
 
     def maybe_checkpoint(self):
         if not self.cp_pct or not self.scanned:return
-        if hasattr(self,'root') and self.preload.get() and int(self.workers.get()) and not self.preload_paused and not getattr(self,'index_error',''):return
+        if hasattr(self,'root') and self.preload.get() and worker_count(self.workers.get()) and not self.preload_paused and not getattr(self,'index_error',''):return
         slot, delta = divmod(self.scanned, self.cp_step)
         # One checkpoint per fixed byte interval, in its first half only.
         # Unsafe boundaries may be skipped, never pushed against the next slot.
@@ -2793,12 +2987,17 @@ class App:
         if hidden and not force and pos-getattr(self,'last_vim_frame',0)<65536:return True
         self.last_vim_frame=pos
         if self.screen.dirty or self.first_render:
-            if len(self.lines_cache)!=self.screen.lines or self.first_render:
-                self.lines_cache=[[] for _ in range(self.screen.lines)]; dirty=range(self.screen.lines)
-            else:dirty=self.screen.dirty
-            for y in dirty:
-                if 0<=y<self.screen.lines:self.lines_cache[y]=row_data(self.screen.buffer[y],self.screen.columns)
-            if self.lines_cache!=self.prev:self.append_frame(pos,self.lines_cache)
+            index_rows=getattr(self,'index_rows',None)
+            if index_rows is not None:
+                if index_rows.update(self.screen,self.first_render):self.index_frame_count+=1
+            else:
+                if len(self.lines_cache)!=self.screen.lines or self.first_render:
+                    self.lines_cache=[[] for _ in range(self.screen.lines)]; dirty=range(self.screen.lines)
+                else:dirty=self.screen.dirty
+                for y in dirty:
+                    if 0<=y<self.screen.lines:
+                        self.lines_cache[y]=row_data(self.screen.buffer[y],self.screen.columns)
+                if self.lines_cache!=self.prev:self.append_frame(pos,self.lines_cache)
             self.screen.dirty.clear(); self.first_render=False
         if (force or regular) and self.filter.state=='text' and not self.decoder.getstate()[0]:
             # Checkpoints can be written at any accepted semantic/periodic boundary.
@@ -2820,12 +3019,12 @@ class App:
         running=len(getattr(self,'parallel_running',{})); index=int(getattr(self,'index_proc',None) is not None)
         ready=self.ready_bytes(); lines=[f'Ready cache: {ready:,} / {self.total:,} B ({ready/total:.1%})',
             f'Checkpoint index: {indexed:,} / {self.total:,} B ({indexed/total:.1%}) | {len(getattr(self,"checkpoint_offsets",[]))} points',
-            f'Workers: {running+index}/{self.workers.get()} (index {index}, frames {running}) | ready ranges: {len(getattr(self,"parallel_ready",{}))} | errors: {len(getattr(self,"parallel_failed",{}))}']
+            f'Workers: {running+index}/{worker_count(self.workers.get())} (index {index}, frames {running}) | ready ranges: {len(getattr(self,"parallel_ready",{}))} | errors: {len(getattr(self,"parallel_failed",{}))}']
         retries=getattr(self,'parallel_retry_counts',{}); due=getattr(self,'parallel_retry_due',{})
         if retries:lines.append(f'Retries: {len(due)} pending; up to 2 automatic retries per segment.')
-        if report.get('rate') is not None:lines.append(f'Index: {report["rate"]/1048576:.2f} MiB/s | last report {max(0,time.time()-report.get("time",time.time())):.1f} s ago')
+        if report.get('rate') is not None:lines.append(f'Index: {format_rate(report["rate"])} | last report {max(0,time.time()-report.get("time",time.time())):.1f} s ago')
         for (start,end),r in sorted(getattr(self,'parallel_progress',{}).items()):
-            off=r.get('offset',start); lines.append(f'Frames {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {r.get("rate",0)/1048576:.2f} MiB/s | report {max(0,time.time()-r.get("time",time.time())):.1f} s ago')
+            off=r.get('offset',start); lines.append(f'Frames {start/total:.1%}-{end/total:.1%}: {(off-start)/max(1,end-start):.1%} | {format_rate(r.get("rate",0))} | report {max(0,time.time()-r.get("time",time.time())):.1f} s ago')
         for (start,end),detail in sorted(getattr(self,'parallel_failure_details',{}).items()):
             job=(start,end); attempt=retries.get(job,0)
             state=(f'automatic retry {attempt}/2' if attempt else 'manual retry') if job in due or job in getattr(self,'parallel_running',{}) else 'manual retry required'
@@ -2842,7 +3041,7 @@ class App:
         elif getattr(self,'parallel_failed',set())-set(getattr(self,'parallel_retry_due',{})):label=f'Background: error | ready {ready:.0%}'
         elif getattr(self,'parallel_retry_due',{}) or any(j in getattr(self,'parallel_retry_counts',{}) for j in getattr(self,'parallel_running',{})):label=f'Background: retrying | ready {ready:.0%}'
         elif ready>=1:label='Background: ready 100%'
-        elif not int(self.workers.get()):label=f'Background: {ready:.1%}'
+        elif not worker_count(self.workers.get()):label=f'Background: {ready:.1%}'
         else:
             label=(f'Index {indexed:.1%} | ' if self.cp_pct else '')+f'Cache {ready:.1%} | {running} workers'
             stamps=[report.get('time',0) or getattr(self,'index_started',0)+time.time()-time.monotonic()] if getattr(self,'index_proc',None) is not None else []
@@ -2871,8 +3070,10 @@ class App:
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='fast-search':return
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='search':
             self.show_search_progress(); return
+        if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='byte':
+            target=self.job[1]; self.pos.configure(text=f'Loading position: {min(1,self.scanned/max(1,target)):.1%} | {human_size(self.scanned)} / {human_size(target)}'); return
         if getattr(self,'busy',False) and getattr(self,'job',(None,))[0]=='fine':
-            self.pos.configure(text=f'Byte step: {self.fine_replay.offset:,} / {self.fine_target:,} B'); return
+            self.pos.configure(text=f'Rebuilding emulator: {min(1,self.fine_replay.offset/max(1,self.fine_target)):.1%} | {human_size(self.fine_replay.offset)} / {human_size(self.fine_target)}'); return
         if getattr(self,'fine_offset',None) is not None:
             offset=self.fine_offset; self.pos.configure(text=f'Byte {offset:,} / {self.total:,} | {offset/max(1,self.total):.2%}'); return
         base=self.frame_base
@@ -2905,21 +3106,9 @@ class App:
                     if not hit:break
                     pos=f'{hit}+{len(term)}c'; self.text.tag_add('hit',hit,pos)
         self.text.configure(state='disabled'); self.text.xview_moveto(x); self.text.yview_moveto(yview)
-    def slide(self,v):
-        # Only seek on release, not for each mouse movement.
-        pass
-    def seek_release(self,event):
-        if self.slider_double_active:
-            self.slider_double_active=False; return 'break'
-        if self.slider_pending is not None:self.root.after_cancel(self.slider_pending); self.slider_pending=None
-        if not self.frames or self.busy:return
-        self.playing=False; target=int(self.slider.get()); path=self.path
-        def go():
-            self.slider_pending=None
-            if self.path==path and not self.busy:self.request('byte',target)
-        self.slider_pending=self.root.after(500,go)
     def request(self,kind,target):
         if self.busy or not self.frames:return
+        if kind=='byte':self.marker_bar.drag_offset=target; self.marker_bar.paint_playhead()
         if kind=='index' and getattr(self,'fine_offset',None) is not None:
             kind,target='step',(self.fine_offset,target-self.index)
         position=target if kind=='byte' else target[0] if kind=='step' else getattr(self,'search_start',self.search_origin) if kind=='search' else None
@@ -3041,11 +3230,12 @@ class App:
             cancelled=self.cancel.is_set()
             if cancelled: done=True; self.playing=False
             if done:
-                self.busy=False
+                self.busy=False; self.marker_bar.drag_offset=None
                 if kind=='search':
                     self.finish_search(result,cancelled); return
                 if result is not None:self.show(result)
                 elif not cancelled:self.show(self.index)
+                else:self.marker_bar.paint_playhead()
                 if self.resume_view:
                     self.text.xview_moveto(self.resume_view[0]); self.text.yview_moveto(self.resume_view[1]); self.resume_view=None
                 self.status.set(('Cancelled. ' if cancelled else '')+f'Processed {self.scanned/max(1,self.total):.1%} of log; {len(self.frames):,} frames cached.'+(' | Checkpoint: '+self.cp_error if self.cp_error else ''))
@@ -3054,10 +3244,12 @@ class App:
                     else:self.schedule_play()
             else:
                 if kind=='search':self.show_search_progress()
-                else:self.status.set(f'On-demand analysis: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} frames.')
+                else:
+                    self.status.set(f'On-demand analysis: {self.scanned/max(1,self.total):.1%}; {len(self.frames):,} frames.')
+                    if kind=='byte':self.pos.configure(text=f'Loading position: {min(1,self.scanned/max(1,target)):.1%} | {human_size(self.scanned)} / {human_size(target)}'); self.draw_markers()
                 self.root.after(1,self.work)
         except Exception as e:
-            self.busy=False; self.playing=False
+            self.busy=False; self.playing=False; self.marker_bar.drag_offset=None; self.marker_bar.paint_playhead()
             if kind=='search':
                 self.search_summary='Search error: '+str(e)+' '+self.search_details()
                 self.fine_offset=self.search_origin; self.fine_rows=self.search_origin_rows; self.search_origin_rows=None
@@ -3155,7 +3347,10 @@ def index_worker(args):
         a.index_frame_count+=1; a.prev=list(rows)
     # Initial frame already counted in the checkpoint (or frame 1 at offset 0).
     a.append_frame=count_frame
-    a.lines_cache=[row_data(a.screen.buffer[y],c) for y in range(r)]; a.prev=list(a.lines_cache)
+    reference=args.get('reference_index',os.environ.get('TLR_REFERENCE_INDEX')=='1')
+    if reference:
+        a.lines_cache=[row_data(a.screen.buffer[y],c) for y in range(r)]; a.prev=list(a.lines_cache)
+    else:a.index_rows=IndexRows(a.screen)
     began=time.monotonic(); last=0
     def report(done=False):
         write_progress(progress,{'offset':a.scanned,'start':start,'end':a.total,'frame':a.frame_base+a.index_frame_count-1,'rate':(a.scanned-start)/max(.001,time.monotonic()-began),'time':time.time(),'done':done})
