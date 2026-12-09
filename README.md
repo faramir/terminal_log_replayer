@@ -41,7 +41,7 @@ content from terminal logs after files had already been modified or deleted.
 Its Git history preserves the successive source snapshots, experiments,
 regressions, and fixes.
 
-- **Current documented snapshot:** v29
+- **Current documented snapshot:** v30 (pyte backend)
 - **Project initiator, tester, and ChatGPT collaborator:** **Marek Nowicki**
 - **Repository:** <https://github.com/faramir/terminal_log_replayer>
 - **License for this project:** BSD-3-Clause
@@ -77,12 +77,17 @@ format.
 
 ## Screenshots
 
+The screenshots below show v29; the controls and terminal engine are retained, but v30 combines the timeline and slider into one track.
+
 ### Main window
 
 ![Main application window](docs/images/main-window.png)
 
+*Actual v29 screenshot*
+
 The main window shows the reconstructed terminal screen, transport controls,
-status/progress information, the timeline, bookmarks, and scrollbars.
+status/progress information, the timeline, and scrollbars. Bookmarks can also
+be added to the timeline.
 
 ### Search dialog
 
@@ -136,13 +141,20 @@ logging modes may not contain enough information to reconstruct the screen.
 - The direct third-party runtime dependency installed with pip is **`pyte`**.
   You can install it either explicitly or through `requirements.txt`.
 
+### Get the source
+
+```bash
+git clone https://github.com/faramir/terminal_log_replayer.git
+cd terminal_log_replayer
+```
+
 ### Linux / WSL (Debian or Ubuntu)
 
 ```bash
 sudo apt update
 sudo apt install python3 python3-venv python3-tk
 
-cd /path/to/terminal-log-replayer
+cd /path/to/terminal_log_replayer
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install pyte==0.8.2
@@ -204,7 +216,9 @@ Once packaged, the same applies to the executable:
 
 - The slider addresses **byte positions**, not original wall-clock time.
 - Checkpoint markers and bookmarks appear on the timeline.
-- Background status is reflected with color-coded segments.
+- Click or drag the integrated timeline slider; release to seek. Double-click to add or edit a bookmark.
+- Hover over any segment for its state, byte offset and percentage.
+- Open **Help → Timeline legend...** for a graphical explanation of the colors and markers. Green is ready cache; amber is reported worker progress, not a readable live preview. Red marks errors on a separate lane. Blue diamonds are real saved emulator checkpoints.
 - Right-clicking timeline elements provides additional actions.
 
 ## 4. Search and regular expressions
@@ -266,8 +280,22 @@ Background processing can:
 - retry failed segments,
 - keep already valid segments while repairing only faulty ones.
 
-In v29, the interface is in English and includes clearer status information,
-including **Background: off/on**, worker counts, progress, and diagnostics.
+In v30 the proven pyte emulator, checkpoint format and worker architecture are retained. Background analysis is enabled by default for new configurations, and the editable worker count defaults to Auto (available logical CPUs minus one, minimum 1 and maximum 64). Existing saved preferences are preserved. The checkpoint percentage remains adjustable. The indexer shares the worker limit. The default periodic frame interval is now 32 KiB (32768 bytes), instead of 256 bytes. The selector also offers 64 KiB (65536 bytes) and 128 KiB (131072 bytes). This reduces periodic screen sampling during indexing and rendering; semantic screen-event boundaries and exact stream-unit navigation are unchanged. A larger interval may omit intermediate states from the saved frames and reconstructed-screen searches. Use a smaller interval when detailed recovery is needed. Changing the interval selects a different checkpoint cache; existing global and per-log settings are preserved. The first-pass indexer still needs sequential emulation and screen comparisons to maintain global frame numbering, so more render workers do not necessarily accelerate a cold index. The optimized indexer avoids constructing styled runs for identical raw rows, and stops comparing rendered rows after detecting a real screen change. It still captures every dirty row for the next comparison and falls back to the original styled-run comparison when necessary. Emulation, frame boundaries, checkpoint serialization and renderer validation are unchanged.
+
+### Optional index benchmark
+
+The application does not create persistent performance diagnostic logs. If you used a preview of v30 that created `replay-data/diagnostics/`, you can remove that directory after closing the application. Normal settings, checkpoints, and temporary worker/cache files are unaffected. The background information panel shows live progress. For an optional benchmark, the following command prints the results to the terminal and removes its temporary data on normal completion.
+
+To compare the new indexer with the original on a small log, use the same geometry, encoding, Vim/graphics mode, checkpoint density and periodic interval for both runs:
+
+```bash
+python benchmark_index.py session.log --cols 237 --rows 64 --batch 32768 --checkpoints 5 --compare-reference
+```
+
+This runs two cold indexes sequentially in separate temporary directories (no GUI or competing render processes), prints elapsed time and throughput and compares final frame counts, checkpoint offsets and compressed checkpoint SHA-256 hashes. It never writes to the application's checkpoint cache. For a single optimized run omit `--compare-reference`. A hash mismatch is a reason to investigate, not proof by itself that the rendered screens differ. Start with a short log, since the comparison can be slow. The original indexer is still available for troubleshooting: on Linux/WSL launch `TLR_REFERENCE_INDEX=1 python putty_replay.py`; in PowerShell set `$env:TLR_REFERENCE_INDEX = '1'` before launching. If investigating a suspected checkpoint discrepancy, use fresh checkpoints for the chosen log/settings rather than resuming the suspect ones.
+
+
+The Rust backend was evaluated experimentally but not adopted because some real logs did not reproduce correctly. Only the UI and reporting improvements were backported. The original LGPL requirements remain applicable.
 
 ## 7. About and Licenses dialogs
 
@@ -324,7 +352,7 @@ Example outline:
 
 ```bash
 WINPY='/mnt/c/Tools/WinPython/python/python.exe'
-cd /mnt/c/Projects/terminal-log-replayer
+cd /mnt/c/Projects/terminal_log_replayer
 "$WINPY" -m venv "$(wslpath -w "$PWD/.venv-win")"
 PYTHON="$PWD/.venv-win/Scripts/python.exe"
 "$PYTHON" -m pip install -r "$(wslpath -w "$PWD/requirements.txt")"
@@ -382,7 +410,7 @@ git log --reverse --decorate
 or compare versions directly, for example:
 
 ```bash
-git diff v23 v29
+git diff v23 v30
 ```
 
 The repository contains **source history**, documentation, build helpers,

@@ -3,10 +3,10 @@
 The project source code is offered under BSD-3-Clause (see `LICENSE`). This
 license does not replace the licenses of independently installed or bundled
 third-party components. No third-party library source or binary is vendored in
-this source repository. The following references are for the v29 application;
+this source repository. The following references are for the v30 application;
 the exact dependency inventory of any executable depends on its build.
 
-The v29 application also includes **Help → Licenses...**, which can display
+The application also includes **Help → Licenses...**, which can display
 project and collected third-party license texts from inside the running
 program. That convenience does not replace the separate legal obligations of a
 public binary release.
@@ -91,10 +91,27 @@ actual release, preserve and supply the precise source used, rather than relying
 on the continued availability of an upstream download. Test the rebuilt program
 with the modified library before publishing binary packages.
 
-## In-application notices (v29)
+## In-application notices (v30)
 
 Help → Licenses displays the project license and GNU LGPL/GPL texts built into
 the script, plus original build-specific notices gathered by `prepare_licenses.py`.
 The generated module is bundled with the executable. Verify the actual packaged
 components and provide any additional required notices using `--extra NAME=PATH`.
 This feature does not replace the source/recombination obligations listed above.
+
+## Separate downloads in a GitHub Release
+
+The standalone executable may remain a separate download. For the LGPL v3
+section 4(d)(0) route, make the exact corresponding source and rebuild materials
+available alongside it, at no extra charge, and clearly link to them in the
+release notes. Users need not download the source archive to run the executable.
+The repository tag must identify the exact application source used for the build.
+A practical separate archive includes the matching pyte source distribution
+(and any local changes), the application source or exact release source archive,
+build instructions and scripts, build-specific dependency versions and collected
+notices, and all applicable license texts. Include the precise other materials
+necessary to rebuild with a modified pyte. Retain the notices in the executable
+and verify that the rebuild works. The separate archive is not required to be
+installed next to the executable at runtime. Providing only a pyte source ZIP
+without the remaining corresponding application and build materials is not a
+complete compliance plan.
