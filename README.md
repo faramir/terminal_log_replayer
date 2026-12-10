@@ -77,13 +77,13 @@ format.
 
 ## Screenshots
 
-The screenshots below show v29; the controls and terminal engine are retained, but v30 combines the timeline and slider into one track.
+The screenshots below show v30 as it combines the timeline and slider into one track.
 
 ### Main window
 
 ![Main application window](docs/images/main-window.png)
 
-*Actual v29 screenshot*
+*Actual v30 screenshot*
 
 The main window shows the reconstructed terminal screen, transport controls,
 status/progress information, the timeline, and scrollbars. Bookmarks can also
@@ -284,8 +284,6 @@ In v30 the proven pyte emulator, checkpoint format and worker architecture are r
 
 ### Optional index benchmark
 
-The application does not create persistent performance diagnostic logs. If you used a preview of v30 that created `replay-data/diagnostics/`, you can remove that directory after closing the application. Normal settings, checkpoints, and temporary worker/cache files are unaffected. The background information panel shows live progress. For an optional benchmark, the following command prints the results to the terminal and removes its temporary data on normal completion.
-
 To compare the new indexer with the original on a small log, use the same geometry, encoding, Vim/graphics mode, checkpoint density and periodic interval for both runs:
 
 ```bash
@@ -294,8 +292,6 @@ python benchmark_index.py session.log --cols 237 --rows 64 --batch 32768 --check
 
 This runs two cold indexes sequentially in separate temporary directories (no GUI or competing render processes), prints elapsed time and throughput and compares final frame counts, checkpoint offsets and compressed checkpoint SHA-256 hashes. It never writes to the application's checkpoint cache. For a single optimized run omit `--compare-reference`. A hash mismatch is a reason to investigate, not proof by itself that the rendered screens differ. Start with a short log, since the comparison can be slow. The original indexer is still available for troubleshooting: on Linux/WSL launch `TLR_REFERENCE_INDEX=1 python putty_replay.py`; in PowerShell set `$env:TLR_REFERENCE_INDEX = '1'` before launching. If investigating a suspected checkpoint discrepancy, use fresh checkpoints for the chosen log/settings rather than resuming the suspect ones.
 
-
-The Rust backend was evaluated experimentally but not adopted because some real logs did not reproduce correctly. Only the UI and reporting improvements were backported. The original LGPL requirements remain applicable.
 
 ## 7. About and Licenses dialogs
 
