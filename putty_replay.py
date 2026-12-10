@@ -312,6 +312,12 @@ class Terminal(pyte.Screen):
     def __init__(self,*args):
         self.main_state=None
         super().__init__(*args)
+    def select_graphic_rendition(self,*attrs,private=False):
+        # pyte dispatches CSI ? ... m as SGR with private=True.
+        # Private SGR is not a normal color command (e.g. XTQMODKEYS).
+        # Ignore it without changing attributes or aborting the input stream.
+        if not private:
+            super().select_graphic_rendition(*attrs)
     def set_mode(self,*modes,**kwargs):
         if kwargs.get('private') and 1049 in modes and self.main_state is None:
             self.main_state=copy.deepcopy({k:v for k,v in self.__dict__.items() if k!='main_state'})
